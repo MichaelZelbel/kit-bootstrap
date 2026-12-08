@@ -2467,13 +2467,30 @@ kb_install_hermes() {
     [ -x "$HOME/.local/bin/hermes" ] && { export PATH="$HOME/.local/bin:$PATH"; kb_persist_path; }
     ok "Hermes is already here"; return 0
   fi
+  # KB_HERMES_COMMIT (optional, v2.19): install exactly this Hermes commit instead of whatever
+  # Hermes ships today (an untested Hermes broke every fresh install on 7-8 December 2026). It
+  # must be a full 40-character commit; anything else stops here, before anything is fetched.
+  # Unset, the command below is the one earlier versions ran. Hermes' installer records no update
+  # channel for a --commit pin, so `hermes update` keeps offering newer stable releases.
+  local pin=()
+  if [ -n "${KB_HERMES_COMMIT+x}" ]; then
+    case "$KB_HERMES_COMMIT" in
+      *[!0123456789abcdef]*|"") warn "KB_HERMES_COMMIT must be a full 40-character commit (lowercase 0-9 and a-f), so Hermes was not installed."
+                      kb_note_missing "Hermes"; return 1 ;;
+    esac
+    if [ "${#KB_HERMES_COMMIT}" -ne 40 ]; then
+      warn "KB_HERMES_COMMIT must be a full 40-character commit (lowercase 0-9 and a-f), so Hermes was not installed."
+      kb_note_missing "Hermes"; return 1
+    fi
+    pin=(--commit "$KB_HERMES_COMMIT")
+  fi
   log "Installing Hermes..."
   export PATH="$HOME/.local/bin:$PATH"
   # --non-interactive: on a real terminal Hermes' installer runs its own `hermes setup` and
   # `hermes gateway install` wizards on /dev/tty, and with its output silenced here the person saw
   # "Installing Hermes..." and nothing else, forever (fresh Ubuntu 24.04, 2026-10-18). CI has no
   # terminal, so it never hung there. Godspeed connects the AI later with `hermes model`.
-  curl -fsSL https://hermes-agent.nousresearch.com/install.sh 2>/dev/null | bash -s -- --non-interactive >/dev/null 2>&1
+  curl -fsSL https://hermes-agent.nousresearch.com/install.sh 2>/dev/null | bash -s -- --non-interactive ${pin[@]+"${pin[@]}"} >/dev/null 2>&1
   kb_persist_path
   if kb_hermes_here; then ok "Hermes installed"; return 0; fi
   warn "Hermes did not become usable. Open a new terminal and run: hermes --version"

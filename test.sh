@@ -855,6 +855,32 @@ t "and the launcher landed where Hermes puts it" \
 t "and Hermes' installer is told --non-interactive, so its own wizards never wait unseen" \
   "$(cat "$_hm/fresh/installer-args" 2>/dev/null)" "--non-interactive"
 
+# KB_HERMES_COMMIT (v2.19): a named Hermes release. Set, Hermes' installer is told --commit <value>;
+# unset, it gets exactly what v2.18 sent; a value that is not 40 lowercase hex characters stops
+# before anything is fetched. The stand-in installer records its arguments, as above.
+_pin="0123456789abcdef0123456789abcdef01234567"
+mkdir -p "$_hm/pinned" "$_hm/unpinned" "$_hm/badpin"
+out="$( ( curl() { cat "$_hm/fake-installer.sh"; }
+          HOME="$_hm/pinned"; PATH="/usr/bin:/bin"; KB_HERMES_COMMIT="$_pin"
+          kb_install_hermes >/dev/null 2>&1; echo "rc=$?" ) )"
+t "a named Hermes commit installs" "$out" "rc=0"
+t "and Hermes' installer is told --commit with that value"   "$(cat "$_hm/pinned/installer-args" 2>/dev/null)" "--non-interactive --commit $_pin"
+out="$( ( curl() { cat "$_hm/fake-installer.sh"; }
+          HOME="$_hm/unpinned"; PATH="/usr/bin:/bin"; unset KB_HERMES_COMMIT
+          kb_install_hermes >/dev/null 2>&1; echo "rc=$?" ) )"
+t "no named commit installs as before" "$out" "rc=0"
+t "and Hermes' installer gets exactly what it always got, no --commit"   "$(cat "$_hm/unpinned/installer-args" 2>/dev/null)" "--non-interactive"
+for _bad in "abc123" "${_pin}0" "${_pin%?}g" "$(printf '%s' "$_pin" | tr a-f A-F)" ""; do
+  out="$( ( curl() { cat "$_hm/fake-installer.sh"; }
+            HOME="$_hm/badpin"; PATH="/usr/bin:/bin"; KB_HERMES_COMMIT="$_bad"
+            KB_MISSING=""; kb_install_hermes 2>&1; echo "rc=$? missing=$KB_MISSING" ) )"
+  case "$out" in *"40-character"*"rc=1 missing= Hermes"*) t "a malformed Hermes commit [$_bad] stops with a plain sentence" yes yes ;;
+                 *) t "a malformed Hermes commit [$_bad] stops with a plain sentence" "$out" "40-character ... rc=1" ;; esac
+done
+t "and a malformed commit never ran Hermes' installer" "$([ -e "$_hm/badpin/installer-args" ] && echo ran || echo no)" "no"
+# Hermes already here is still skipped, pin or not.
+t "a Hermes already here is skipped even with a named commit"   "$(KB_HERMES_COMMIT="$_pin" KB_HERMES_BIN="$_hm/hermes-here" kb_install_hermes 2>&1 | grep -c 'already here')" "1"
+
 # A fetch that delivers nothing must warn and note the miss, never claim success.
 out="$( ( curl() { :; }
           HOME="$_hm/empty"; PATH="/usr/bin:/bin"
