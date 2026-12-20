@@ -2,11 +2,14 @@
 # =============================================================================
 # publish-kit.sh — put a built kit in front of buyers, in one command.
 #
-#   bash publish-kit.sh <tarball> <gist-id> <install.sh> [token-dir]
+#   bash publish-kit.sh <tarball> <gist-id> <install.sh>
 #
 # e.g.
 #   bash publish-kit.sh dist/hermes-ops-kit-v1.0.7.tar.gz \
-#        fec343846a03592daaa083bf061f5e36 dist/install.sh 1cab1053c45c1aaaa0bafdcb
+#        fec343846a03592daaa083bf061f5e36 dist/install.sh
+#
+# (An old fourth argument, the unlisted path segment of the former download
+# server, is still accepted and ignored, so an old command line keeps working.)
 #
 # WHY THIS EXISTS
 #
@@ -28,6 +31,14 @@
 # URL and compares the fingerprint to what the published gist demands. If those
 # two disagree, buyers are broken, and it says so and exits non-zero.
 #
+# WHERE THE TARBALLS GO: into the kit's own secret install gist, next to its
+# install.sh. Nothing a customer touches lives on the maintainer's servers
+# (R-055 / D-329). A secret gist serves a binary intact, but only git can put
+# one there (`gh gist create` refuses binaries), so this script clones the gist,
+# swaps the tarball, and pushes. KIT_URL is the gist's raw URL pinned to the
+# revision that added the tarball, so a later release (which removes the old
+# tarball from the gist's current files) never breaks a buyer on an older link.
+#
 # It is safe to run twice.
 # =============================================================================
 
@@ -48,37 +59,40 @@ if [ "${1:-}" = "--check" ]; then
 fi
 
 if [ "$CHECK_ONLY" -eq 0 ]; then
-  TARBALL="${1:?usage: publish-kit.sh <tarball> <gist-id> <install.sh> [token-dir]}"
+  TARBALL="${1:?usage: publish-kit.sh <tarball> <gist-id> <install.sh>}"
   GIST_ID="${2:?missing gist id}"
   INSTALL_SH="${3:?missing path to install.sh}"
-  TOKEN_DIR="${4:-}"
+  if [ -n "${4:-}" ]; then echo "note: the 4th argument is ignored (tarballs now live in the gist)." >&2; fi
 fi
-
-# WHERE THE TARBALLS GO is the publisher's own business, so it is named in the environment and not
-# here: this repository is public, and until 18 October 2026 these lines named the maintainer's
-# production server and the path of a private key on his machine.
-#   KIT_HOST         the ssh login of the download server, e.g. root@downloads.example.com
-#   KIT_BASE_URL     the web address the kits are served from, e.g. https://downloads.example.com/kits
-#   KIT_SSH_KEY      the key for that login (default: ssh's own)
-#   KIT_ARTIFACT_ROOT the folder on that server (default /srv/mc-artifacts/kits)
-HOST="${KIT_HOST:-}"
-KEY="${KIT_SSH_KEY:-}"
-ROOT="${KIT_ARTIFACT_ROOT:-/srv/mc-artifacts/kits}"
-BASE="${KIT_BASE_URL:-}"
 
 log()  { printf "\033[1;34m[publish]\033[0m %s\n" "$*"; }
 die()  { printf "\033[1;31m[stop]\033[0m %s\n" "$*" >&2; exit 1; }
-if [ "$CHECK_ONLY" -eq 0 ]; then
-  [ -n "$HOST" ] && [ -n "$BASE" ] || die "Set KIT_HOST and KIT_BASE_URL to the download server (see the top of this file)."
-fi
-
 command -v gh >/dev/null || die "The GitHub CLI is needed to read the gist."
+
+# The download URL of an installer, from either shape of the KIT_URL line.
+installer_url() {
+  sed -n -e 's/^KIT_URL="\${KIT_URL:-\([^"}]*\)}".*/\1/p' -e 's/^KIT_URL="\([^"$]*\)".*/\1/p' | head -n1
+}
+
+# The installer is the file named install.sh; failing that the one file that is
+# not a tarball. The gist also holds the tarball, which can sort first, so
+# "first file" would be wrong.
+pick_installer() {
+  local names n=0 pick="" f
+  names="$(gh api "gists/$1" --jq '.files | keys[]')" || return 1
+  if printf '%s\n' "$names" | grep -Fqx 'install.sh'; then echo install.sh; return 0; fi
+  while IFS= read -r f; do
+    case "$f" in *.tar.gz) ;; "") ;; *) n=$((n+1)); pick="$f" ;; esac
+  done <<< "$names"
+  [ "$n" -eq 1 ] || return 1
+  echo "$pick"
+}
 
 # --- check mode: read the live state, touch nothing -------------------------
 if [ "$CHECK_ONLY" -eq 1 ]; then
-  GIST_FILE="$(gh api "gists/$GIST_ID" --jq '.files | keys[0]')"
+  GIST_FILE="$(pick_installer "$GIST_ID")" || die "Cannot tell which file in the gist is the installer."
   LIVE="$(gh api "gists/$GIST_ID" --jq ".files[\"$GIST_FILE\"].content")"
-  LIVE_URL="$(printf '%s' "$LIVE" | sed -n 's/^KIT_URL="\([^"]*\)".*/\1/p')"
+  LIVE_URL="$(printf '%s' "$LIVE" | installer_url)"
   LIVE_SHA="$(printf '%s' "$LIVE" | sed -n 's/^EXPECTED_SHA="\([a-f0-9]*\)".*/\1/p')"
   LIVE_VER="$(printf '%s' "$LIVE" | sed -n 's/^KIT_VERSION="\([^"]*\)".*/\1/p')"
   echo "  gist     : $GIST_ID ($GIST_FILE), version $LIVE_VER"
@@ -100,34 +114,50 @@ fi
 [ -f "$TARBALL" ]    || die "No tarball at $TARBALL"
 [ -f "$INSTALL_SH" ] || die "No install.sh at $INSTALL_SH"
 
-SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no)
-[ -n "$KEY" ] && SSH_OPTS+=(-i "$KEY")
 FILE="$(basename "$TARBALL")"
 SHA="$(sha256sum "$TARBALL" | awk '{print $1}')"
+GIST_FILE="$(pick_installer "$GIST_ID")" || die "Cannot tell which file in the gist is the installer."
+OWNER="$(gh api "gists/$GIST_ID" --jq .owner.login)"
+[ -n "$OWNER" ] && [ "$OWNER" != null ] || die "Could not read the gist's owner."
 
-# The path segment is what keeps the download unlisted, the same way the
-# existing `godspeed publish` mechanism does. Reuse the kit's own segment across
-# releases so old links keep working; a new one is only for a new kit.
-if [ -z "$TOKEN_DIR" ]; then
-  TOKEN_DIR="$(openssl rand -hex 12)"
-  log "New unlisted path segment for this kit: $TOKEN_DIR"
-fi
-URL="$BASE/$TOKEN_DIR/$FILE"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+GIT_AUTH=(-c "credential.helper=" -c "credential.helper=!gh auth git-credential")
 
-log "Uploading $FILE ($(wc -c < "$TARBALL") bytes)"
-ssh "${SSH_OPTS[@]}" "$HOST" "mkdir -p '$ROOT/$TOKEN_DIR'"
-scp -q "${SSH_OPTS[@]}" "$TARBALL" "$HOST:$ROOT/$TOKEN_DIR/"
-ssh "${SSH_OPTS[@]}" "$HOST" "chmod -R a+rX '$ROOT/$TOKEN_DIR'"
+log "Cloning gist $GIST_ID"
+git "${GIT_AUTH[@]}" clone -q --depth 1 "https://gist.github.com/$GIST_ID.git" "$WORK/g" || die "Could not clone the gist."
+git -C "$WORK/g" config user.name  "kit-publisher"
+git -C "$WORK/g" config user.email "kit-publisher@users.noreply.github.com"
+git -C "$WORK/g" config commit.gpgsign false
+
+log "Adding $FILE ($(wc -c < "$TARBALL") bytes), removing older tarballs"
+git -C "$WORK/g" rm -q --ignore-unmatch -- '*.tar.gz' >/dev/null
+cp "$TARBALL" "$WORK/g/$FILE"
+git -C "$WORK/g" add -- "$FILE"
+git -C "$WORK/g" commit -q --allow-empty -m "Add $FILE"
+git "${GIT_AUTH[@]}" -C "$WORK/g" push -q origin HEAD || die "Pushing the tarball to the gist failed."
+REV="$(git -C "$WORK/g" rev-parse HEAD)"
+URL="https://gist.githubusercontent.com/$OWNER/$GIST_ID/raw/$REV/$FILE"
 
 log "Pointing $INSTALL_SH at it"
-sed -i "s|^KIT_URL=.*|KIT_URL=\"$URL\"|"        "$INSTALL_SH"
+# Two shapes of the download line exist: plain KIT_URL="..." and an overridable
+# default KIT_URL="${KIT_URL:-...}". Keep whichever the installer uses.
+if grep -q '^KIT_URL="\${KIT_URL:-' "$INSTALL_SH"; then
+  sed -i "s|^KIT_URL=.*|KIT_URL=\"\${KIT_URL:-$URL}\"|" "$INSTALL_SH"
+else
+  sed -i "s|^KIT_URL=.*|KIT_URL=\"$URL\"|"        "$INSTALL_SH"
+fi
 sed -i "s|^EXPECTED_SHA=.*|EXPECTED_SHA=\"$SHA\"|" "$INSTALL_SH"
 bash -n "$INSTALL_SH" || die "install.sh no longer parses after the edit."
 printf '%s *%s\n' "$SHA" "$FILE" > "$(dirname "$TARBALL")/${FILE%.tar.gz}.sha256"
 
 log "Publishing install.sh to gist $GIST_ID"
-GIST_FILE="$(gh api "gists/$GIST_ID" --jq '.files | keys[0]')"
-gh gist edit "$GIST_ID" -f "$GIST_FILE" "$INSTALL_SH" >/dev/null
+cp "$INSTALL_SH" "$WORK/g/$GIST_FILE"
+git -C "$WORK/g" add -- "$GIST_FILE"
+if ! git -C "$WORK/g" diff --cached --quiet; then
+  git -C "$WORK/g" commit -q -m "Point the installer at $FILE"
+  git "${GIT_AUTH[@]}" -C "$WORK/g" push -q origin HEAD || die "Pushing install.sh to the gist failed."
+fi
 
 # ---------------------------------------------------------------------------
 # The only check that means anything: walk the buyer's path.
@@ -135,14 +165,19 @@ gh gist edit "$GIST_ID" -f "$GIST_FILE" "$INSTALL_SH" >/dev/null
 # ---------------------------------------------------------------------------
 log "Checking what a buyer actually gets"
 LIVE="$(gh api "gists/$GIST_ID" --jq ".files[\"$GIST_FILE\"].content")"
-LIVE_URL="$(printf '%s' "$LIVE" | sed -n 's/^KIT_URL="\([^"]*\)".*/\1/p')"
+LIVE_URL="$(printf '%s' "$LIVE" | installer_url)"
 LIVE_SHA="$(printf '%s' "$LIVE" | sed -n 's/^EXPECTED_SHA="\([a-f0-9]*\)".*/\1/p')"
 
 [ "$LIVE_URL" = "$URL" ] || die "The gist points at $LIVE_URL, not the file just uploaded."
 [ "$LIVE_SHA" = "$SHA" ] || die "The gist expects $LIVE_SHA, but the file is $SHA."
 
 TMP="$(mktemp)"
-curl -fsSL -o "$TMP" "$LIVE_URL" || { rm -f "$TMP"; die "The published URL does not download: $LIVE_URL"; }
+# a just-pushed raw URL can take a moment to be served
+for _try in 1 2 3 4; do
+  curl -fsSL -o "$TMP" "$LIVE_URL" && break
+  [ "$_try" -lt 4 ] || { rm -f "$TMP"; die "The published URL does not download: $LIVE_URL"; }
+  sleep 3
+done
 file "$TMP" | grep -q 'gzip compressed' || { rm -f "$TMP"; die "The published URL served something that is not a tarball."; }
 GOT="$(sha256sum "$TMP" | awk '{print $1}')"
 rm -f "$TMP"
@@ -152,5 +187,4 @@ log "Published and verified end to end."
 echo
 echo "  version fingerprint : $SHA"
 echo "  download            : $URL"
-echo "  buyers run          : curl -fsSL \"https://gist.githubusercontent.com/MichaelZelbel/$GIST_ID/raw/$GIST_FILE\" | bash"
-echo "  path segment (reuse it for the next release of this kit): $TOKEN_DIR"
+echo "  buyers run          : curl -fsSL \"https://gist.githubusercontent.com/$OWNER/$GIST_ID/raw/$GIST_FILE\" | bash"
