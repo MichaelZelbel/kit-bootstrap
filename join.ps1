@@ -36,6 +36,11 @@ param(
 # Started from PowerShell 7, Windows PowerShell 5.1 inherits its module path and cannot find Get-FileHash: use its own.
 if($PSVersionTable.PSEdition -eq 'Desktop' -and $env:PSModulePath -match '(?i)[\\/]PowerShell[\\/](7[^\\/;]*|Modules)([\\/;]|$)'){$env:PSModulePath=(@((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\Modules'),$(if([Environment]::GetEnvironmentVariable('PSModulePath','Machine')){[Environment]::GetEnvironmentVariable('PSModulePath','Machine')}else{(Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')+';'+(Join-Path $PSHOME 'Modules')}))|Where-Object{$_}) -join ';'}
 
+# git waits for ever on a connection that is open but sends nothing. Two minutes without a single byte
+# end the download, and the step says what it could not fetch (the same two values are in lib.sh).
+if(-not $env:GIT_HTTP_LOW_SPEED_LIMIT){$env:GIT_HTTP_LOW_SPEED_LIMIT='1'}
+if(-not $env:GIT_HTTP_LOW_SPEED_TIME){$env:GIT_HTTP_LOW_SPEED_TIME='120'}
+
 function Write-KbOk   { param($m) Write-Host "   ok: $m" }
 function Write-KbWarn { param($m) Write-Warning $m }
 function Write-KbSay  { param($m) Write-Host "`n== $m" -ForegroundColor Cyan }

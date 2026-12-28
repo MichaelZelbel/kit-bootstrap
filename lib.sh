@@ -23,7 +23,15 @@
 #   - Breaking changes go to a v2 branch. The v1 branch only gets fixes.
 # =============================================================================
 
-KB_LIB_VERSION="2.2.0"
+KB_LIB_VERSION="2.2.1"
+
+# --- A download that goes silent ends ------------------------------------------
+# git waits for ever on a connection that is open but sends nothing, and the setup then stands
+# still without a word (seen on 28 December 2026 in the server image's test: fifteen minutes on
+# one clone). Two minutes without a single byte now end the download, and the step says what it
+# could not fetch. A slow line is never cut off, only a silent one. A value already set is kept.
+export GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1}"
+export GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-120}"
 
 # --- Output ------------------------------------------------------------------
 # The same colour-printf block that was pasted into all four installers. The

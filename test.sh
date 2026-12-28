@@ -3267,6 +3267,23 @@ t "the Windows finish page says where it is, how to start talking, and where to 
 t "the finish page's label is fitted to those words, so the newsletter line is not cut off" \
   "$(grep -c 'WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);' windows/godspeed-setup.iss)" "1"
 echo
+# A download that goes silent ends by itself (git waits for ever otherwise). The stand-in takes the
+# connection and never sends a byte.
+t "a silent git download ends after two minutes, and a value already set is kept" \
+  "$(env -u GIT_HTTP_LOW_SPEED_LIMIT -u GIT_HTTP_LOW_SPEED_TIME bash -c 'eval "$(cat lib.sh)"; printf "%s %s " "$GIT_HTTP_LOW_SPEED_LIMIT" "$GIT_HTTP_LOW_SPEED_TIME"'; GIT_HTTP_LOW_SPEED_TIME=7 bash -c 'eval "$(cat lib.sh)"; printf "%s" "$GIT_HTTP_LOW_SPEED_TIME"')" "1 120 7"
+t "Windows sets the same two values" "$(grep -cE "^if\(-not .env:GIT_HTTP_LOW_SPEED_(LIMIT|TIME)\)\{.env:GIT_HTTP_LOW_SPEED_(LIMIT='1'|TIME='120')\}" join.ps1)" "2"
+if command -v node >/dev/null 2>&1; then
+  _sd="$(mktemp -d)"
+  node -e 'const s=require("net").createServer(c=>c.on("error",()=>{}));s.listen(0,"127.0.0.1",()=>console.log(s.address().port));setTimeout(()=>process.exit(0),60000)' > "$_sd/port" &
+  _sp=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$_sd/port" ] && break; sleep 0.5; done
+  t "a git download from a server that never answers gives up by itself" \
+    "$(P="$(tr -d '\r\n' < "$_sd/port")" D="$_sd/copy" GIT_HTTP_LOW_SPEED_TIME=2 timeout 40 bash -c 'eval "$(cat lib.sh)"; git clone --quiet "http://127.0.0.1:$P/kit.git" "$D" >/dev/null 2>&1; echo "gave up $?"')" "gave up 128"
+  kill "$_sp" 2>/dev/null; rm -rf "$_sd"
+else
+  echo "  skip  the silent download itself (no node here)"
+fi
+
 # reexec_as_user: the account writes its own copy of the installer. Root writing there would follow a
 # link the account had put at that name.
 _rx="$(mktemp -d)"; mkdir -p "$_rx/bin" "$_rx/home" "$_rx/tmp"
