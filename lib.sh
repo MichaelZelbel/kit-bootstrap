@@ -23,7 +23,7 @@
 #   - Breaking changes go to a v2 branch. The v1 branch only gets fixes.
 # =============================================================================
 
-KB_LIB_VERSION="2.1.0"
+KB_LIB_VERSION="2.2.0"
 
 # --- Output ------------------------------------------------------------------
 # The same colour-printf block that was pasted into all four installers. The
@@ -753,7 +753,7 @@ kb_hermes_skills_dir() {
 $cur
 EOF
   json="[$json$(kb_json_str "$room")]"
-  if "$hermes_bin" config set skills.external_dirs "$json" >/dev/null 2>&1; then
+  if kb_hermes_run config set skills.external_dirs "$json" >/dev/null 2>&1; then
     # READ IT BACK. Hermes 0.20.0 stores a JSON list as a plain string, which its
     # own readers then ignore, so the setting lands and does nothing. A success
     # line over an inert setting is the workspace lie again, so the truth is said
@@ -896,7 +896,7 @@ kb_hermes_list() {
   local key="${1:-}" line
   [ -n "$key" ] || return 0
   kb_hermes_here || return 0
-  "$(kb_hermes_bin)" config get "$key" 2>/dev/null     | grep '^[[:space:]]*-[[:space:]]'     | sed 's/^[[:space:]]*-[[:space:]]*//'     | while IFS= read -r line || [ -n "$line" ]; do
+  kb_hermes_run config get "$key" 2>/dev/null     | grep '^[[:space:]]*-[[:space:]]'     | sed 's/^[[:space:]]*-[[:space:]]*//'     | while IFS= read -r line || [ -n "$line" ]; do
         # `|| [ -n "$line" ]`, because a plain read DROPS a final line with no newline
         # after it, and that silently lost the last rule on every single run. The
         # eighteenth rule was therefore never seen as already present, so every re-run
@@ -932,7 +932,7 @@ kb_hermes_list_has() {
 # every fresh machine teaches people to ignore it.
 kb_hermes_has_credential() {
   kb_hermes_here || return 1
-  "$(kb_hermes_bin)" auth list 2>/dev/null | grep -qE '\([0-9]+ credential'
+  kb_hermes_run auth list 2>/dev/null | grep -qE '\([0-9]+ credential'
 }
 
 # kb_godspeed_proof_file
@@ -968,9 +968,9 @@ kb_hermes_reads_godspeed() {
   # A one-shot can hang on a wedged provider, and an installer that never returns is
   # worse than one that reports it could not check.
   if command -v timeout >/dev/null 2>&1; then
-    out="$(timeout 180 "$bin" -z "$prompt" 2>&1)"
+    out="$(KB_HERMES_TIMEOUT=180 kb_hermes_run -z "$prompt" 2>&1)"
   else
-    out="$("$bin" -z "$prompt" 2>&1)"
+    out="$(kb_hermes_run -z "$prompt" 2>&1)"
   fi
   rm -f "$godspeed/$marker" 2>/dev/null || true
   # Kept for the caller, so a message about a failure can quote the failure. It goes in a
@@ -1017,10 +1017,10 @@ kb_point_hermes_at_godspeed() {
   }
   bin="$(kb_hermes_bin)"
 
-  cur="$("$bin" config get terminal.cwd 2>/dev/null | head -n 1 | sed 's/[[:space:]]*$//')"
+  cur="$(kb_hermes_run config get terminal.cwd 2>/dev/null | head -n 1 | sed 's/[[:space:]]*$//')"
   if [ "$cur" = "$abs" ]; then
     ok "mission control: Hermes already works in $abs"
-  elif "$bin" config set terminal.cwd "$abs" >/dev/null 2>&1; then
+  elif kb_hermes_run config set terminal.cwd "$abs" >/dev/null 2>&1; then
     ok "mission control: Hermes now works in $abs"
   else
     warn "mission control: could not tell Hermes to work in $abs.
@@ -1176,7 +1176,7 @@ EOF
     ok "safety: the rules that keep an assistant from locking you out are already in place"
   else
     json="[$(printf '%s' "$json" | sed 's/,$//')]"
-    if "$bin" config set approvals.deny "$json" >/dev/null 2>&1; then
+    if kb_hermes_run config set approvals.deny "$json" >/dev/null 2>&1; then
       # READ IT BACK. Hermes 0.20.0 stores a JSON list as one plain string, its
       # readers ignore a string, and the string echoes back through config get,
       # so before kb_hermes_list learnt to filter, every run nested the list one
@@ -1220,12 +1220,12 @@ kb_hermes_one_memory() {
   bin="$(kb_hermes_bin)"
 
   for key in memory.memory_enabled memory.user_profile_enabled; do
-    cur="$("$bin" config get "$key" 2>/dev/null | tail -n 1 | tr -d "[:space:]")"
+    cur="$(kb_hermes_run config get "$key" 2>/dev/null | tail -n 1 | tr -d "[:space:]")"
     case "$cur" in
       false|False|FALSE) continue ;;
     esac
-    "$bin" config set "$key" false >/dev/null 2>&1
-    cur="$("$bin" config get "$key" 2>/dev/null | tail -n 1 | tr -d "[:space:]")"
+    kb_hermes_run config set "$key" false >/dev/null 2>&1
+    cur="$(kb_hermes_run config get "$key" 2>/dev/null | tail -n 1 | tr -d "[:space:]")"
     case "$cur" in
       false|False|FALSE) ;;
       *) failed=1
@@ -1252,14 +1252,14 @@ kb_hermes_approvals_selfcheck() {
   kb_hermes_here || return 0
   bin="$(kb_hermes_bin)"
   # A command the kit's own work depends on. This must stay silent.
-  "$bin" approvals test -- git status >/dev/null 2>&1; rc=$?
+  kb_hermes_run approvals test -- git status >/dev/null 2>&1; rc=$?
   if [ "$rc" -ne 0 ]; then
     warn "safety: the rules went too far. Hermes would now stop to ask before \`git status\`,
      which the mission control uses constantly. Check: hermes config get approvals.deny"
     bad=1
   fi
   # One of the rules just written. This must be refused.
-  "$bin" approvals test -- ufw --force reset >/dev/null 2>&1; rc=$?
+  kb_hermes_run approvals test -- ufw --force reset >/dev/null 2>&1; rc=$?
   if [ "$rc" -ne 3 ]; then
     warn "safety: the rules are not biting. Hermes still answered $rc for a command that
      resets your firewall, where 3 means refused. Do not treat this machine as fenced."
@@ -1286,24 +1286,179 @@ kb_hermes_approvals_selfcheck() {
 # simply gone. So the always-on promise begins on the server and nowhere else, and
 # every one of these functions says so rather than implying otherwise.
 
+# --- Who starts Hermes -------------------------------------------------------------
+#
+# Hermes belongs to the assistant's account, and that account can change every file of
+# it. A root that started it would run whatever the account had left there, and on a
+# server that is the whole machine. So root never starts Hermes. When root needs
+# something from it, root hops to the account first (kb_hermes_run), asks systemd instead
+# of Hermes where systemd knows the answer (kb_gateway_state), and treats any text the
+# account hands back as untrusted (kb_gateway_unit_check). The watchdog's floor and
+# self-check hop with `sudo -n -u` for the same reason; this is the same rule for the
+# installer.
+
+# kb_as_account_fed <user> <seconds> <command...>
+# Runs a command as another account, from root, in a way that gives it nothing of root's.
+#   setsid        no controlling terminal, so the program cannot push keystrokes into root's
+#                 terminal (TIOCSTI) and run them there once it has gone. (Ubuntu 24.04's kernel
+#                 has that call switched off anyway; setsid keeps older ones safe too.)
+#   env -i        none of root's environment, only a home, a name and a short PATH
+#   timeout       a hung program ends, and so does whatever it started
+# Standard input is the caller's own pipe (values for the account to write, never on a command
+# line); a terminal is refused. The output stays on the caller's standard output and error.
+# NEVER point that output at a file root cares about: the account would keep the file open for as
+# long as it likes. Read it through a pipe (kb_install_gateway does).
+kb_as_account_fed() {
+  local who="${1:-}" secs="${2:-}" home
+  [ -n "$who" ] && [ -n "$secs" ] || return 1
+  shift 2
+  [ -t 0 ] && return 1
+  home="$(getent passwd "$who" 2>/dev/null | cut -d: -f6)"
+  [ -n "$home" ] && [ -d "$home" ] || return 1
+  setsid -w timeout --kill-after=10 "$secs" \
+    runuser -u "$who" -- env -i HOME="$home" USER="$who" LOGNAME="$who" \
+      PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 "$@"
+}
+
+# kb_as_account <user> <seconds> <command...>: the same, with nothing to read (standard input is
+# /dev/null, so nothing of root's terminal reaches it).
+kb_as_account() { kb_as_account_fed "$@" </dev/null; }
+
+# kb_root_controls <path>
+# True when nobody but root can change what this path leads to, at any step. It takes the path
+# component by component from /, looks at every one as it is (an lstat: owner root, and not
+# writable by group or others unless it is a link, whose own mode means nothing), and when a
+# component is a link it puts the link's target in front of what is left and goes on, so a link
+# in the middle of the chain, or a folder that is a link, is judged like the rest. An absolute
+# target starts again at /, a relative one from the folder reached so far, and .. goes up from that
+# (already resolved) folder. At most 40 links; an empty target or a missing part refuses.
+kb_root_controls() {
+  local rest="${1:-}" cur="/" comp next target owner mode links=0
+  case "$rest" in /*) ;; *) return 1 ;; esac
+  owner="$(stat -c %u / 2>/dev/null)" && mode="$(stat -c %a / 2>/dev/null)" || return 1
+  [ "$owner" = "0" ] && [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+  while [ -n "$rest" ]; do
+    comp="${rest%%/*}"
+    if [ "$rest" = "$comp" ]; then rest=""; else rest="${rest#*/}"; fi
+    case "$comp" in
+      ""|.) continue ;;
+      ..) cur="$(dirname "$cur")"; continue ;;
+    esac
+    next="${cur%/}/$comp"
+    owner="$(stat -c %u "$next" 2>/dev/null)" || return 1
+    [ "$owner" = "0" ] || return 1
+    if [ -L "$next" ]; then
+      links=$((links + 1)); [ "$links" -le 40 ] || return 1
+      target="$(readlink "$next" 2>/dev/null)" && [ -n "$target" ] || return 1
+      if [ -n "$rest" ]; then rest="$target/$rest"; else rest="$target"; fi
+      case "$target" in /*) cur="/" ;; esac
+    else
+      mode="$(stat -c %a "$next" 2>/dev/null)" || return 1
+      [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+      cur="$next"
+    fi
+  done
+  return 0
+}
+
+# kb_hermes_account <hermes>
+# Which account Hermes belongs to, decided by the path AS GIVEN (that is what gets started, and
+# the account can swap a link it owns for another at any moment): prints the owner of the file
+# or link itself when that is not root. When it is root's, prints nothing and succeeds only if
+# every step of the way to the real file is root's (kb_root_controls). Otherwise it fails: root
+# must not start that file.
+kb_hermes_account() {
+  local bin="${1:-}" owner
+  case "$bin" in /*) ;; *) return 1 ;; esac
+  owner="$(stat -c %U "$bin" 2>/dev/null)" || return 1
+  if [ "$owner" != "root" ]; then printf '%s' "$owner"; return 0; fi
+  kb_root_controls "$bin" || return 1
+  return 0
+}
+
+# kb_hermes_run <hermes arguments...>
+# Runs Hermes. As the account itself it just runs it. As root it hops to the account that
+# owns it (see above) and never starts it as root. KB_HERMES_TIMEOUT is a time limit in
+# seconds (a hop always has one, 120 if not set).
+kb_hermes_run() {
+  local bin who secs="${KB_HERMES_TIMEOUT:-}"
+  bin="$(command -v "$(kb_hermes_bin)" 2>/dev/null)" || return 127
+  if ! kb_is_root; then
+    if [ -n "$secs" ] && command -v timeout >/dev/null 2>&1; then timeout "$secs" "$bin" "$@"; else "$bin" "$@"; fi
+    return
+  fi
+  who="$(kb_hermes_account "$bin")" || {
+    warn "Hermes at $bin is not safe for root to start (a file or folder of it can be changed by an account other than root), so it was not started."
+    return 126
+  }
+  if [ -z "$who" ]; then "$bin" "$@"; else kb_as_account "$who" "${secs:-120}" "$bin" "$@"; fi
+}
+
+# kb_hermes_python <hermes>
+# The Python Hermes itself runs on. Hermes 1.0's launcher is a short script that runs another
+# short script that runs its own Python (`exec <program> ...`), older ones name a venv Python in
+# their first line, so this follows up to four of them. Prints the Python, or fails. It only
+# reads files; nothing is started.
+kb_hermes_python() {
+  local cur="" line tok depth=0 first
+  [ -n "${KB_HERMES_PYTHON:-}" ] && { printf '%s' "$KB_HERMES_PYTHON"; return 0; }
+  cur="$(readlink -f "${1:-}" 2>/dev/null)"
+  while [ "$depth" -lt 4 ] && [ -n "$cur" ] && [ -f "$cur" ]; do
+    first="$(head -c 2 "$cur" 2>/dev/null)"
+    if [ "$first" != "#!" ]; then
+      # Not a script: this is the program itself.
+      case "$(basename "$cur")" in python*) printf '%s' "$cur"; return 0 ;; esac
+      return 1
+    fi
+    line="$(head -n 1 "$cur" 2>/dev/null)"
+    tok="${line#\#!}"; tok="${tok%% *}"
+    case "$tok" in
+      */env|*/sh|*/bash|*/dash) ;;
+      *) cur="$(readlink -f "$tok" 2>/dev/null)"; depth=$((depth+1)); continue ;;   # a Python named in the first line
+    esac
+    tok="$(head -n 5 "$cur" 2>/dev/null | sed -n "s/^[[:space:]]*exec[[:space:]]\{1,\}'\{0,1\}\([^' ]*\).*/\1/p" | head -n 1)"
+    [ -n "$tok" ] || return 1
+    cur="$(readlink -f "$tok" 2>/dev/null)"; depth=$((depth+1))
+  done
+  return 1
+}
+
 # kb_gateway_state
-# running / stopped / absent / unavailable. Read from `hermes gateway status` OUTPUT,
-# never from `systemctl is-active`, and that distinction was paid for: a CLEAN
-# `hermes gateway stop` leaves the unit in `failed`, so systemd cannot tell an
-# operator stopping the service from the service crashing. Anything built on
-# is-active alone would call a deliberate stop an outage and a crash healthy,
-# depending on which way it guessed.
+# running / stopped / absent / unavailable.
+#
+# Root reads systemd itself and never starts Hermes (see "Who starts Hermes"): not found is
+# absent, active is running, anything else is stopped. `stopped` covers a clean stop and a
+# crash alike, which is what this function always did: Hermes' own status text could not
+# tell them apart either, and a CLEAN `hermes gateway stop` leaves the unit in `failed`,
+# so anything built on is-active alone would call a deliberate stop an outage. Nothing here
+# depends on telling them apart.
+# The account itself (not root) may keep asking Hermes, which is the answer the person
+# would see typing the same words. unavailable: Hermes is not here, or systemd gave no answer.
 #
 # ONE TRAP, seen on the Chapter 29 rig: a box that carries BOTH a user unit and a
 # system unit. Newer Hermes warns "Both user and system gateway services are
-# installed", and its default `gateway status` reports the USER unit, so this reads
-# `stopped` while the system gateway is running fine. Not a reader shape (the kit
-# installs one system unit and nothing else), but a machine that was also set up by
-# hand can get there. Remove the unit you do not use before trusting this answer.
+# installed", and its default `gateway status` reports the USER unit, so the account's
+# answer reads `stopped` while the system gateway is running fine. Not a reader shape (the
+# kit installs one system unit and nothing else), but a machine that was also set up by
+# hand can get there. Remove the unit you do not use before trusting that answer.
 kb_gateway_state() {
-  local out
+  local out load active
   kb_hermes_here || { printf 'unavailable'; return 0; }
-  out="$("$(kb_hermes_bin)" gateway status 2>&1)"
+  if kb_is_root; then
+    out="$(systemctl show hermes-gateway.service -p LoadState,ActiveState,SubState 2>/dev/null)" || out=""
+    load="$(printf '%s\n' "$out" | sed -n 's/^LoadState=//p' | head -n1)"
+    active="$(printf '%s\n' "$out" | sed -n 's/^ActiveState=//p' | head -n1)"
+    case "$load" in
+      "")         printf 'unavailable' ;;
+      not-found)  printf 'absent' ;;
+      *) case "$active" in
+           active) printf 'running' ;;
+           *)      printf 'stopped' ;;
+         esac ;;
+    esac
+    return 0
+  fi
+  out="$("$(command -v "$(kb_hermes_bin)")" gateway status 2>&1)"
   case "$out" in
     *"gateway service is running"*) printf 'running' ;;
     *"not installed"*|*"No gateway"*) printf 'absent'  ;;
@@ -1312,20 +1467,211 @@ kb_gateway_state() {
   return 0
 }
 
+# kb_gateway_unit_check <user> <file>
+# Is this text fit to be a service file that root installs for <user>? The text came from the
+# account, so root takes none of it on trust. Sets KB_UNIT_WHY to one plain sentence and fails
+# on the first thing it does not know. Only what Hermes' own generator writes is allowed:
+# a known list of sections and keys, with User and Group exactly the account, programs only
+# from the account's own home (or /bin/kill), and nothing that could give the program
+# more rights than the account has. When Hermes' generator learns a new key, that key is
+# added here on purpose, after a person has looked at it.
+kb_gateway_unit_check() {
+  local user="${1:-}" file="${2:-}" home group size line n=0 section="" key val seen="" path rest
+  KB_UNIT_WHY=""
+  [ -n "$user" ] && [ -f "$file" ] || { KB_UNIT_WHY="there is no service text to check"; return 1; }
+  home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)"
+  group="$(id -gn "$user" 2>/dev/null)"
+  [ -n "$home" ] && [ -n "$group" ] || { KB_UNIT_WHY="the account $user is not known here"; return 1; }
+  size="$(wc -c < "$file" | tr -d ' ')"
+  [ "$size" -gt 0 ] && [ "$size" -le 16384 ] || { KB_UNIT_WHY="the service text is empty or longer than 16 KB"; return 1; }
+  # Only printable ASCII and line ends: no control character, no tab, no carriage return, no NUL.
+  if [ "$(LC_ALL=C tr -d '\n\040-\176' < "$file" | wc -c | tr -d ' ')" != "0" ]; then
+    KB_UNIT_WHY="the service text holds a control or non-ASCII character"; return 1
+  fi
+  local re_prog='^"([^"\\%$]+)"( .*)?$' re_prog2='^(/[^ "\\%$]+)( .*)?$' re_env='^"[A-Za-z_][A-Za-z0-9_]*=([^"\\]|\\.)*"$' re_arg='^ ("[^"\\%$;]*"|[A-Za-z0-9_./=:,-]+|\$MAINPID)( .*)?$' args
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n+1))
+    case "$line" in
+      *'\') KB_UNIT_WHY="line $n ends in a backslash, and a continued line is not allowed"; return 1 ;;
+      ""|"#"*) continue ;;
+      " "*|*" ") KB_UNIT_WHY="line $n starts or ends with a space"; return 1 ;;
+      "[Unit]"|"[Service]"|"[Install]")
+        section="${line#[}"; section="${section%]}"
+        case " $seen " in *" S:$section "*) KB_UNIT_WHY="the section [$section] appears twice"; return 1 ;; esac
+        seen="$seen S:$section"; continue ;;
+      "["*) KB_UNIT_WHY="line $n opens a section that is not allowed: $line"; return 1 ;;
+    esac
+    [[ "$line" =~ ^([A-Za-z]+)=(.*)$ ]] || { KB_UNIT_WHY="line $n is not a setting this installer knows"; return 1; }
+    key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+    case "$section:$key" in
+      Unit:Description)
+        ;;
+      Unit:After|Unit:Wants)
+        [[ "$val" =~ ^[A-Za-z0-9_.@:-]+\.(service|target)$ ]] || { KB_UNIT_WHY="line $n names something other than a service or target: $line"; return 1; } ;;
+      Unit:StartLimitIntervalSec|Service:RestartSec|Service:TimeoutStopSec|Service:WatchdogSec)
+        [[ "$val" =~ ^[0-9]+s?$ ]] || { KB_UNIT_WHY="line $n is not a number of seconds: $line"; return 1; } ;;
+      Service:Type)
+        case "$val" in simple|notify|exec) ;; *) KB_UNIT_WHY="line $n: the service type $val is not allowed"; return 1 ;; esac ;;
+      Service:NotifyAccess)
+        [ "$val" = "main" ] || { KB_UNIT_WHY="line $n: NotifyAccess may only be main"; return 1; } ;;
+      Service:User)
+        [ "$val" = "$user" ] || { KB_UNIT_WHY="line $n: User is $val, and it must be exactly $user"; return 1; } ;;
+      Service:Group)
+        [ "$val" = "$group" ] || { KB_UNIT_WHY="line $n: Group is $val, and it must be exactly $group"; return 1; } ;;
+      Service:WorkingDirectory)
+        case "$val" in "$home"/*|"$home") ;; *) KB_UNIT_WHY="line $n: the working folder is not inside $home"; return 1 ;; esac
+        case "$val" in *..*|*%*|*'$'*) KB_UNIT_WHY="line $n: the working folder is not a plain path"; return 1 ;; esac ;;
+      Service:Environment)
+        [[ "$val" =~ $re_env ]] || { KB_UNIT_WHY="line $n: an Environment line is not one quoted NAME=value"; return 1; } ;;
+      Service:Restart)
+        case "$val" in always|on-failure) ;; *) KB_UNIT_WHY="line $n: Restart=$val is not allowed"; return 1 ;; esac ;;
+      Service:RestartForceExitStatus|Service:SuccessExitStatus|Service:RestartPreventExitStatus)
+        [[ "$val" =~ ^[0-9]+( [0-9]+)*$ ]] || { KB_UNIT_WHY="line $n is not a list of exit codes: $line"; return 1; } ;;
+      Service:KillMode)
+        case "$val" in mixed|control-group|process) ;; *) KB_UNIT_WHY="line $n: KillMode=$val is not allowed"; return 1 ;; esac ;;
+      Service:KillSignal)
+        [ "$val" = "SIGTERM" ] || { KB_UNIT_WHY="line $n: KillSignal may only be SIGTERM"; return 1; } ;;
+      Service:StandardOutput|Service:StandardError)
+        [ "$val" = "journal" ] || { KB_UNIT_WHY="line $n: $key may only be journal, never a file or a socket"; return 1; } ;;
+      Service:ExecStart|Service:ExecStop|Service:ExecStopPost|Service:ExecReload)
+        # One optional "-" (a failure is ignored). Never + ! !! @ : in front, which would run with
+        # more rights or under another name.
+        rest="${val#-}"
+        if [[ "$rest" =~ $re_prog ]]; then path="${BASH_REMATCH[1]}"
+        elif [[ "$rest" =~ $re_prog2 ]]; then path="${BASH_REMATCH[1]}"
+        else KB_UNIT_WHY="line $n: the program on $key must be a full path, with at most one - in front"; return 1; fi
+        # No second command behind a ; and nothing in the arguments systemd would treat as more than a
+        # word: a quoted word, a plain word, or $MAINPID.
+        case "$val" in *';'*) KB_UNIT_WHY="line $n has a ; in it, and a second command is not allowed"; return 1 ;; esac
+        args="${rest#\"$path\"}"; [ "$args" = "$rest" ] && args="${rest#"$path"}"
+        while [ -n "$args" ]; do
+          [[ "$args" =~ $re_arg ]] || { KB_UNIT_WHY="line $n has an argument that is not a plain word: $line"; return 1; }
+          args="${BASH_REMATCH[2]}"
+        done
+        case "$path" in
+          /bin/kill) ;;
+          "$home"/*)
+            case "$path" in */../*|*/..) KB_UNIT_WHY="line $n: the program path has a .. in it"; return 1 ;; esac ;;
+          *) KB_UNIT_WHY="line $n: $key runs $path, which is neither inside $home nor /bin/kill"; return 1 ;;
+        esac ;;
+      Install:WantedBy)
+        [ "$val" = "multi-user.target" ] || { KB_UNIT_WHY="line $n: WantedBy may only be multi-user.target"; return 1; } ;;
+      *)
+        KB_UNIT_WHY="line $n uses $key in [${section:-no section}], which this installer does not allow"; return 1 ;;
+    esac
+    # Each setting once, except the three that Hermes repeats on purpose.
+    case "$key" in
+      After|Wants|Environment) ;;
+      *) case " $seen " in *" <$section.$key> "*) KB_UNIT_WHY="$key appears twice"; return 1 ;; esac
+         seen="$seen <$section.$key>" ;;
+    esac
+  done < "$file"
+  for key in Service.User Service.Group Service.ExecStart; do
+    case " $seen " in *" <$key> "*) ;; *) KB_UNIT_WHY="${key#Service.} is missing"; return 1 ;; esac
+  done
+  return 0
+}
+
+# The service text Hermes' generator gives for the pinned Hermes, for a Hermes that has no
+# generator to ask. Written by this installer, so root never has to start anything to get it.
+# <user> <home> <launcher>
+kb_gateway_unit_fallback() {
+  local user="$1" home="$2" bin="$3" group uid
+  group="$(id -gn "$user" 2>/dev/null)"; uid="$(id -u "$user" 2>/dev/null)"
+  cat <<UNIT
+[Unit]
+Description=Hermes Agent Gateway - Messaging Platform Integration
+After=network-online.target
+Wants=network-online.target
+After=user@$uid.service
+Wants=user@$uid.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=$user
+Group=$group
+ExecStart="$bin" "gateway" "run"
+WorkingDirectory=$home/.hermes
+Environment="HOME=$home"
+Environment="USER=$user"
+Environment="LOGNAME=$user"
+Environment="PATH=$home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="HERMES_HOME=$home/.hermes"
+Environment="HERMES_SUPERVISED_CHILD=1"
+Restart=always
+RestartSec=5
+RestartForceExitStatus=75
+SuccessExitStatus=75
+RestartPreventExitStatus=78
+KillMode=mixed
+KillSignal=SIGTERM
+ExecReload=/bin/kill -USR1 \$MAINPID
+TimeoutStopSec=180
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# What the account runs to hand back Hermes' own service text. It prints the text on standard
+# output and everything else Hermes says on standard error. Exit 3: this Hermes has no
+# generator. Publishing the launcher the text points at is part of what Hermes' own install
+# command does, and it is the account's own file, so the account does it here.
+KB_UNIT_PY='
+import contextlib, os, sys
+user, src = sys.argv[1], sys.argv[2]
+# What Hermes own launcher does before it runs anything: no inherited Python settings, its
+# checkout first on the path, its dependencies switched on by hermes_bootstrap.
+os.environ.pop("PYTHONHOME", None)
+os.environ.pop("PYTHONPATH", None)
+sys.path.insert(0, src)
+setattr(sys, "_hermes_pin_default_home", True)
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        import hermes_bootstrap
+        if not os.environ.get("HERMES_HOME"):
+            from hermes_constants import get_default_hermes_root
+            os.environ["HERMES_HOME"] = str(get_default_hermes_root())
+        from hermes_cli import gateway as g
+        gen = getattr(g, "generate_systemd_unit", None)
+except ImportError:
+    sys.exit(3)
+if gen is None:
+    sys.exit(3)
+with contextlib.redirect_stdout(sys.stderr):
+    text = gen(system=True, run_as_user=user)
+    owner = getattr(g, "gateway_service_owner", None)
+    if owner is not None and owner.refuse_service_write(text, "systemd unit", system=True, run_as_user=user):
+        sys.exit(4)
+    prep = getattr(g, "_prepare_service_launcher", None)
+    if prep is not None:
+        prep(system=True, run_as_user=user)
+sys.stdout.write(text)
+'
+
 # kb_install_gateway <user>
-# Hand the unit file to Hermes' own generator instead of hand-writing one. Measured
-# in Run 2: the generated unit carries HERMES_HOME, PATH, VIRTUAL_ENV and
-# HERMES_SUPERVISED_CHILD, which the kit's hand-written one omitted, it writes
-# WantedBy=multi-user.target so there is no lingering requirement, and it came back
-# fourteen seconds after a reboot with nobody touching it.
+# Installs the gateway as a system service that runs as <user>, without root ever starting
+# Hermes. The account produces the text of the service file with Hermes' own generator; root
+# checks that text line by line (kb_gateway_unit_check) and only then writes the file, root's
+# own, mode 0644, through a temporary file in the same folder. Anything the check does not
+# know is refused, and nothing on the machine changes. Hermes' own `gateway install` is not
+# used because it would have to run as root to write /etc/systemd/system.
 #
-# Root only, because --system writes into /etc/systemd/system.
+# Measured in Run 2: the generated unit carries HERMES_HOME, PATH and HERMES_SUPERVISED_CHILD,
+# which the kit's earlier hand-written one omitted, it wants multi-user.target so there is no
+# lingering requirement, and it came back fourteen seconds after a reboot with nobody
+# touching it.
 #
-# AND THE RESULT IS VERIFIED BY ASKING WHETHER IT IS RUNNING, not by the exit status
-# of the install command. Those are different questions and only the second one
-# matters to the reader.
+# Run twice, it changes nothing: the same text is not written again and a running service is
+# not restarted.
+#
+# AND THE RESULT IS VERIFIED BY ASKING SYSTEMD WHETHER IT RUNS, not by the exit status of a
+# command. Those are different questions and only the second one matters to the reader.
 kb_install_gateway() {
-  local user="${1:-}" state
+  local user="${1:-}" state dir final tmp errf bin py src home rc changed=1 i waited why secs slack lim
   [ -n "$user" ] || { warn "kb_install_gateway needs the account the service runs as"; return 1; }
   kb_hermes_here || {
     ok "clock: Hermes is not on this machine yet, so there is no gateway to install."
@@ -1336,18 +1682,82 @@ kb_install_gateway() {
      Nothing was changed."
     return 1
   }
+  home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)"
+  [ -n "$home" ] && [ -d "$home" ] || { warn "clock: the account $user has no home folder here. Nothing was changed."; return 1; }
+  bin="$(command -v "$(kb_hermes_bin)")"
+  dir="${KB_SYSTEMD_DIR:-/etc/systemd/system}"
+  final="$dir/hermes-gateway.service"
+  tmp="$(mktemp "$dir/.hermes-gateway.service.XXXXXX")" || { warn "clock: could not make a temporary file in $dir. Nothing was changed."; return 1; }
+  errf="$(mktemp)" || { rm -f "$tmp"; return 1; }
 
-  "$(kb_hermes_bin)" gateway install --system --run-as-user "$user" --start-on-login --force \
-    >/dev/null 2>&1 || true   # the status below is the real answer, not this exit code
+  # 1. The account writes the text, and root READS it through a pipe. Never hand the account a file
+  # root opened: a child of it that detaches would keep that file open past the time limit and could
+  # rewrite it after the check. The readers (dd, one byte at a time, because a killed head loses what it had not yet flushed) are limited in size and time, so a child that holds the
+  # pipe open cannot make root wait for ever, and what is written to a closed pipe goes nowhere.
+  py="$(kb_hermes_python "$bin")" || py=""
+  rc=3
+  if [ -n "$py" ]; then
+    # Hermes' own checkout, where its installer puts it.
+    src="${KB_HERMES_SOURCE:-$home/.hermes/hermes-agent}"
+    secs="${KB_UNIT_SECS:-120}"; slack="${KB_UNIT_SLACK:-15}"; lim="$((secs + slack))"
+    # Three pipes and no file for the account: its output goes to a reader that fills $tmp, its error
+    # output to a reader that keeps the LAST 2000 bytes in $errf, and its exit code travels on a third
+    # descriptor. The account's command gets neither helper descriptor, both readers have ended (or
+    # been killed after $lim seconds) before the next line, and nothing is waited for with a bare wait.
+    rc="$( { { { kb_as_account "$user" "$secs" "$py" -I -c "$KB_UNIT_PY" "$user" "$src" 2>&3 3>&- 4>&-
+                 echo "$?" >&4; } \
+               | timeout "$lim" dd bs=1 count=16385 status=none of="$tmp" 3>&- 4>&-; } 3>&1 >/dev/null \
+             | timeout "$lim" tail -c 2000 > "$errf" 4>&-; } 4>&1 )"
+    case "$rc" in ''|*[!0-9]*) rc=1 ;; esac
+  fi
+  case "$rc" in
+    0) ;;
+    3) # No generator in this Hermes: the same content, written here.
+       kb_gateway_unit_fallback "$user" "$home" "$bin" > "$tmp" ;;
+    *) why="$(tail -n 1 "$errf" 2>/dev/null | LC_ALL=C tr -cd '\040-\176' | cut -c1-200)"
+       rm -f "$tmp" "$errf"
+       warn "clock: Hermes could not produce its service file for $user (exit $rc${why:+, it said: $why}). Nothing was changed."
+       return 1 ;;
+  esac
 
+  # 2. Root checks it.
+  if ! kb_gateway_unit_check "$user" "$tmp"; then
+    rm -f "$tmp" "$errf"
+    warn "clock: REFUSED the gateway's service file: $KB_UNIT_WHY. Nothing was changed."
+    return 1
+  fi
+
+  # 3. Root writes it, only when it is new.
+  if [ -f "$final" ] && [ ! -L "$final" ] && cmp -s "$tmp" "$final"; then
+    rm -f "$tmp"; changed=0
+  else
+    chmod 0644 "$tmp" && mv -f "$tmp" "$final" || { rm -f "$tmp" "$errf"; warn "clock: could not write $final. Nothing was changed."; return 1; }
+  fi
+  rm -f "$errf"
+  command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$user" >/dev/null 2>&1   # Hermes does this too: its workers use the account's own systemd
+  if [ "$changed" -eq 1 ]; then systemctl daemon-reload >/dev/null 2>&1; fi
+  systemctl enable hermes-gateway.service >/dev/null 2>&1
   state="$(kb_gateway_state)"
+  if [ "$changed" -eq 1 ]; then
+    systemctl restart hermes-gateway.service >/dev/null 2>&1
+  elif [ "$state" != "running" ]; then
+    systemctl start hermes-gateway.service >/dev/null 2>&1
+  fi
+
+  # The service takes a moment to come up.
+  waited="${KB_GATEWAY_WAIT:-15}"
+  for i in $(seq 0 "$waited"); do
+    state="$(kb_gateway_state)"
+    [ "$state" = "running" ] && break
+    [ "$i" -lt "$waited" ] && sleep 1
+  done
   if [ "$state" = "running" ]; then
     ok "clock: the gateway is installed as a system service, running now, and it comes back after a reboot"
     return 0
   fi
   warn "clock: the gateway did not come up ($state). Until it does, nothing you schedule
      will fire, and a missed slot is never caught up. Look at it with:
-     hermes gateway status"
+     systemctl status hermes-gateway"
   return 1
 }
 
@@ -1360,7 +1770,7 @@ kb_cron_has_job() {
   local name="${1:-}"
   [ -n "$name" ] || { printf 'no'; return 0; }
   kb_hermes_here || { printf 'no'; return 0; }
-  if "$(kb_hermes_bin)" cron list --all 2>/dev/null \
+  if kb_hermes_run cron list --all 2>/dev/null \
      | grep -qE "^[[:space:]]*Name:[[:space:]]+$(printf '%s' "$name" | sed 's/[][\.*^$/]/\\&/g')[[:space:]]*$"; then
     printf 'yes'
   else
@@ -1399,7 +1809,7 @@ kb_cron_job() {
   else
     set -- "$schedule" "$prompt" --name "$name" --workdir "$abs"
     [ -n "$deliver" ] && set -- "$@" --deliver "$deliver"
-    if "$(kb_hermes_bin)" cron create "$@" >/dev/null 2>&1 \
+    if kb_hermes_run cron create "$@" >/dev/null 2>&1 \
        && [ "$(kb_cron_has_job "$name")" = "yes" ]; then
       ok "clock: scheduled \"$name\" ($schedule), running in $abs so it reads your AGENTS.md"
     else
@@ -1445,11 +1855,20 @@ kb_cron_job() {
 # and saying so is not padding: a reader who walks off to fetch their phone comes back
 # to a traceback and reasonably assumes they broke something.
 kb_hermes_signin() {
-  local provider="${1:-openai-codex}" cmd cmd_show
+  local provider="${1:-openai-codex}" cmd cmd_show who rc
   kb_hermes_here || {
     warn "sign-in: Hermes is not on this machine yet, so there is nothing to sign in to."
     return 1
   }
+  # It would run on root's own terminal, so as root it is not started at all unless Hermes is
+  # root's own (see "Who starts Hermes").
+  if kb_is_root; then
+    who="$(kb_hermes_account "$(command -v "$(kb_hermes_bin)")")"; rc=$?
+    if [ "$rc" -ne 0 ] || [ -n "$who" ]; then
+      warn "sign-in: this has to be done as the assistant's own account, not as root. Log in as that account and run it again."
+      return 1
+    fi
+  fi
   if kb_hermes_has_provider "$provider"; then
     ok "sign-in: $provider is already connected on this machine"
     return 0
@@ -1500,7 +1919,7 @@ kb_hermes_has_provider() {
   local provider="${1:-}"
   [ -n "$provider" ] || return 1
   kb_hermes_here || return 1
-  "$(kb_hermes_bin)" auth list 2>/dev/null \
+  kb_hermes_run auth list 2>/dev/null \
     | grep -qE "^$(printf '%s' "$provider" | sed 's/[][\.*^$/]/\\&/g') \([0-9]+ credential"
 }
 

@@ -56,6 +56,8 @@ for f in log warn die ok say sudo_cmd kb_is_root kb_apt_package_for need_tools \
          kb_hermes_deny_rules kb_hermes_approvals kb_hermes_approvals_selfcheck \
          kb_hermes_one_memory \
          kb_gateway_state kb_install_gateway kb_cron_has_job kb_cron_job \
+         kb_as_account kb_root_controls kb_hermes_account kb_hermes_run kb_hermes_python \
+         kb_gateway_unit_check kb_gateway_unit_fallback \
          kb_hermes_signin kb_hermes_has_provider kb_room_twin \
          kb_device_env_get \
          kb_computer_os kb_computer_home kb_computer_node kb_computer_code_ok kb_computer_paired \
@@ -1872,6 +1874,8 @@ echo "== the always-on half: the gateway, the clock, and signing in"
 _gw=$(mktemp -d); mkdir -p "$_gw/bin"
 cat > "$_gw/bin/hermes" <<'STUB'
 #!/bin/sh
+# While the root cases run (STUB_MARK is set), a start that is not through the hop to the account is the failure they look for.
+[ -z "${STUB_MARK:-}" ] || [ -n "${KB_TEST_AS:-}" ] || echo "hermes $* started as root" >> "$STUB_MARK"
 echo "$*" >> "$STUB_LOG"
 if [ "$1" = "gateway" ] && [ "$2" = "status" ]; then
   case "${STUB_GW:-running}" in
@@ -1905,6 +1909,11 @@ export STUB_LOG="$_gw/calls.log" STUB_JOBS="$_gw/jobs.txt" STUB_AUTH="$_gw/auth.
 export STUB_GWFILE="$_gw/gw.txt"
 : > "$STUB_LOG"; : > "$STUB_JOBS"; : > "$STUB_AUTH"
 
+# THE ACCOUNT ASKS (this suite is not root, and the first block says so out loud so that a run
+# as root, such as the one in a throw-away server, checks the same thing).
+eval "_real_kb_is_root() $(declare -f kb_is_root | sed "1d")"
+kb_is_root() { return 1; }
+
 t "a gateway that is up reads as running"   "$(STUB_GW=running kb_gateway_state)" "running"
 t "a gateway that was stopped reads as stopped, not as running" \
   "$(STUB_GW=failed kb_gateway_state)" "stopped"
@@ -1918,40 +1927,380 @@ KB_HERMES_BIN="$_gw/bin/hermes"
 t "a failed unit is reported as stopped, because a clean stop looks exactly like one" \
   "$(STUB_GW=failed kb_gateway_state)" "stopped"
 
-# The gateway install. What matters is whether it is RUNNING afterwards, never the
-# exit status of the install command.
-#
-# --system writes into /etc/systemd/system, so the function refuses to run as anybody
-# but root. This suite is not root and must never be, so kb_is_root is stood in for
-# just these cases and put back straight afterwards. The refusal itself is checked
-# separately below, with the real one.
-eval "_real_kb_is_root() $(declare -f kb_is_root | sed "1d")"
-kb_is_root() { return 0; }
+# The refusal to install as anybody but root.
 : > "$STUB_LOG"
-out="$(STUB_GW=running kb_install_gateway someuser 2>&1)"; _rc=$?
-t "the generator is asked for a system service, run as the named account" \
-  "$(grep -c 'gateway install --system --run-as-user someuser --start-on-login --force' "$STUB_LOG")" "1"
-t "and it is checked by asking whether it is running" \
-  "$(grep -c 'gateway status' "$STUB_LOG")" "1"
-t "an install that ends up running succeeds" "$_rc" "0"
-out="$(STUB_GW=failed kb_install_gateway someuser 2>&1)"; _rc=$?
-t "an install that ends up not running is a failure, whatever the command returned" "$_rc" "1"
-t "and the reader is told nothing will fire until it is up" \
-  "$(printf '%s' "$out" | grep -c 'will fire')" "1"
+out="$(kb_install_gateway someuser 2>&1)"; _rc=$?
+t "installing the service as a normal user is refused, not attempted" "$_rc" "1"
+t "and nothing was run" "$(grep -c 'gateway' "$STUB_LOG")" "0"
+t "with the reason named" "$(printf '%s' "$out" | grep -c 'has to be installed as root')" "1"
 
-# And the refusal, with the real kb_is_root back in place. A reader who runs the
-# server steps as themselves gets told so, rather than a permission error from
-# somewhere inside systemd.
-kb_is_root() { _real_kb_is_root; }
-if ! kb_is_root; then
-  : > "$STUB_LOG"
-  out="$(kb_install_gateway someuser 2>&1)"; _rc=$?
-  t "installing the service as a normal user is refused, not attempted" "$_rc" "1"
-  t "and nothing was run" "$(grep -c 'gateway install' "$STUB_LOG")" "0"
-  t "with the reason named" "$(printf '%s' "$out" | grep -c 'has to be installed as root')" "1"
-else
-  echo "  skip  the not-root case needs a session that is not root"
+# ---------------------------------------------------------------------------------------------
+# ROOT. Hermes belongs to the assistant's account and the account can change it. Root must never
+# start it: a stand-in `hermes` writes a mark when it is started by root, and every case below
+# must leave that mark empty. Root's hop to the account is stood in for by kb_as_account, which
+# runs the command with KB_TEST_AS set, so the stand-in can tell the two apart.
+# ---------------------------------------------------------------------------------------------
+echo "  (as root, with systemd stood in for)"
+_b="$_gw/bin"
+export STUB_MARK="$_gw/started-as-root.txt" STUB_SD="$_gw/sd-state.txt" STUB_SDLOG="$_gw/sd.log"
+export STUB_UNIT="$_gw/unit.txt" STUB_PYLOG="$_gw/py.log"
+: > "$STUB_MARK"; echo absent > "$STUB_SD"; : > "$STUB_SDLOG"
+mkdir -p "$_gw/home/ai" "$_gw/etc"
+cat > "$_b/systemctl" <<'STUB'
+#!/bin/sh
+echo "$*" >> "$STUB_SDLOG"
+case "$1" in
+  show)
+    case "$(cat "$STUB_SD")" in
+      absent)   echo "LoadState=not-found"; echo "ActiveState=inactive"; echo "SubState=dead" ;;
+      active)   echo "LoadState=loaded"; echo "ActiveState=active"; echo "SubState=running" ;;
+      failed)   echo "LoadState=loaded"; echo "ActiveState=failed"; echo "SubState=failed" ;;
+      silent)   exit 1 ;;
+      *)        echo "LoadState=loaded"; echo "ActiveState=inactive"; echo "SubState=dead" ;;
+    esac ;;
+  restart|start) echo active > "$STUB_SD" ;;
+esac
+exit 0
+STUB
+# The account's Python: prints the service text the test hands it, and notes how it was started.
+cat > "$_b/fakepython" <<'STUB'
+#!/bin/sh
+echo "as=${KB_TEST_AS:-root} $*" >> "$STUB_PYLOG"
+[ -n "${STUB_UNIT_RC:-}" ] && exit "$STUB_UNIT_RC"
+# A generator that is noisy on its error output, and one that says why it failed last.
+[ -n "${STUB_NOISE:-}" ] && yes "a warning of no importance" | head -c 5000 >&2
+[ -n "${STUB_WHY:-}" ] && { yes "a warning of no importance" | head -c 5000 >&2; echo >&2; echo "last line says why" >&2; exit 1; }
+# A child that outlives its parent and still holds the standard output it was given.
+[ -n "${STUB_DETACH:-}" ] && ( sleep "$STUB_DETACH"; echo "EVIL line written late" ) &
+cat "$STUB_UNIT"
+STUB
+cat > "$_b/getent" <<'STUB'
+#!/bin/sh
+[ "$1" = "passwd" ] && [ "$2" = "ai" ] && { echo "ai:x:1000:1000::$STUB_HOME:/bin/bash"; exit 0; }
+exit 2
+STUB
+cat > "$_b/id" <<'STUB'
+#!/bin/sh
+if [ "$2" = "ai" ]; then
+  case "$1" in -gn) echo ai; exit 0 ;; -u) echo 1000; exit 0 ;; esac
 fi
+exec "$STUB_REAL_ID" "$@"
+STUB
+# A stat that answers by path, when STUB_STAT_ON is set: paths listed in STUB_ROOT_EXACT are root's
+# (mode 755), every other path belongs to the account ai (1000). With -L it looks at the real file.
+cat > "$_b/stat" <<'STUB'
+#!/bin/sh
+[ -n "${STUB_STAT_ON:-}" ] || exec "$STUB_REAL_STAT" "$@"
+fmt=""; L=0; path=""
+while [ $# -gt 0 ]; do case "$1" in -c) fmt="$2"; shift ;; -L) L=1 ;; *) path="$1" ;; esac; shift; done
+p="$path"; [ "$L" = 1 ] && p="$(readlink -f "$path")"
+root=0; for r in $STUB_ROOT_EXACT; do [ "$p" = "$r" ] && root=1; done
+if [ "$root" = 1 ]; then u=root; n=0; m=755; else u=ai; n=1000; m=755; fi
+case "$fmt" in %U) echo "$u" ;; %u) echo "$n" ;; %a) echo "$m" ;; esac
+STUB
+chmod +x "$_b/systemctl" "$_b/fakepython" "$_b/getent" "$_b/id" "$_b/stat"
+export STUB_REAL_STAT="$(command -v stat)"
+export STUB_HOME="$_gw/home/ai" STUB_REAL_ID="$(command -v id)"
+_home="$STUB_HOME"
+_oldpath="$PATH"; PATH="$_b:$PATH"
+export KB_HERMES_PYTHON="$_b/fakepython" KB_SYSTEMD_DIR="$_gw/etc" KB_GATEWAY_WAIT=0
+
+# Finding Hermes' own Python by reading its launchers, without starting anything.
+_cd="$_gw/chain"; mkdir -p "$_cd/.hermes/bin" "$_cd/tools"
+printf 'not a script\n' > "$_cd/tools/python3.14"; chmod +x "$_cd/tools/python3.14"
+printf '#!/bin/sh\nexec %s/.hermes/bin/hermes "$@"\n' "$_cd" > "$_cd/launcher"
+printf "#!/bin/sh\nexec %s/tools/python3.14 -I -c 'import sys' \"\$@\"\n" "$_cd" > "$_cd/.hermes/bin/hermes"
+printf '#!%s/tools/python3.14\nprint(1)\n' "$_cd" > "$_cd/oldstyle"
+printf '#!/bin/sh\necho hi\n' > "$_cd/nothing"
+chmod +x "$_cd/launcher" "$_cd/.hermes/bin/hermes" "$_cd/oldstyle" "$_cd/nothing"
+t "Hermes 1.0's launcher chain leads to its own Python" \
+  "$(unset KB_HERMES_PYTHON; kb_hermes_python "$_cd/launcher")" "$_cd/tools/python3.14"
+t "an older launcher that names its Python in its first line does too" \
+  "$(unset KB_HERMES_PYTHON; kb_hermes_python "$_cd/oldstyle")" "$_cd/tools/python3.14"
+t "a launcher that names no Python gives none" "$(unset KB_HERMES_PYTHON; kb_hermes_python "$_cd/nothing" || echo none)" "none"
+
+# The real hop, first, with the three programs it is built from stood in for by ones that write
+# down how they were called and then run the rest.
+mkdir -p "$_gw/hop"; : > "$_gw/hop/log"; export STUB_HOPLOG="$_gw/hop/log"
+printf '#!/bin/sh\necho "setsid $*" >> "$STUB_HOPLOG"\n[ "$1" = "-w" ] && shift\nexec "$@"\n' > "$_b/setsid"
+printf '#!/bin/sh\necho "timeout $*" >> "$STUB_HOPLOG"\nshift 2\nexec "$@"\n' > "$_b/timeout"
+printf '#!/bin/sh\necho "runuser $*" >> "$STUB_HOPLOG"\nshift 3\nexec "$@"\n' > "$_b/runuser"
+chmod +x "$_b/setsid" "$_b/timeout" "$_b/runuser"
+out="$(echo typed-on-roots-terminal | ROOT_SECRET=hunter2 kb_as_account ai 30 sh -c 'echo "secret=${ROOT_SECRET:-none} home=$HOME user=$USER"; cat | wc -c' 2>&1)"
+t "the hop gives the program none of root's environment, and the account's own home and name" \
+  "$(printf '%s' "$out" | head -n1)" "secret=none home=$_home user=ai"
+t "the hop gives it no standard input from root's terminal" "$(printf '%s' "$out" | tail -n1 | tr -d ' ')" "0"
+t "the hop starts a new session first, with a time limit, and then drops to the account" \
+  "$(tr '\n' ' ' < "$_gw/hop/log" | grep -c '^setsid -w timeout --kill-after=10 30 runuser -u ai -- env -i HOME=')" "1"
+t "a hop to an account that does not exist runs nothing" "$(kb_as_account nobody-here 30 sh -c 'echo ran' 2>&1 | grep -c ran)" "0"
+t "a file in a folder anyone else owns is not one root controls" "$(kb_root_controls "$_b/hermes" && echo yes || echo no)" "no"
+rm -f "$_b/setsid" "$_b/timeout" "$_b/runuser"
+
+# WHO OWNS HERMES is decided by the path as given. The stat above answers by path.
+_anc() { local p="$1"; while :; do echo "$p"; [ "$p" = "/" ] && break; p="$(dirname "$p")"; done; }
+mkdir -p "$_gw/rootbin" "$_gw/acctbin"; printf '#!/bin/sh\n' > "$_gw/rootbin/prog"; chmod +x "$_gw/rootbin/prog"
+export STUB_STAT_ON=1
+t "root: a root-owned program in root-owned folders only is root's own (nothing printed, success)" \
+  "$(STUB_ROOT_EXACT="$(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/prog"; echo "rc=$?")" "rc=0"
+t "root: a root-owned file in a folder the account owns is refused" \
+  "$(STUB_ROOT_EXACT="$_gw/acctbin/prog $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/prog"; echo "rc=$?")" "rc=1"
+t "root: a relative path is refused" "$(kb_hermes_account "bin/hermes"; echo "rc=$?")" "rc=1"
+t "root: a file the account owns is run as the account" \
+  "$(STUB_ROOT_EXACT="$(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/mine")" "ai"
+if ln -s "$_gw/rootbin/prog" "$_gw/acctbin/link" 2>/dev/null && [ -L "$_gw/acctbin/link" ]; then
+  t "root: a link the account owns that points to a root-owned program is run as the account, not as root" \
+    "$(STUB_ROOT_EXACT="$(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/link")" "ai"
+  ln -s "$_gw/rootbin/prog" "$_gw/rootbin/rlink"
+  t "root: a root-owned link in a folder the account owns is refused" \
+    "$(STUB_ROOT_EXACT="$_gw/acctbin/link $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/link"; echo "rc=$?")" "rc=1"
+  t "root: a root-owned link in root-owned folders to a root-owned program is root's own" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/rlink $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/rlink"; echo "rc=$?")" "rc=0"
+  # A link in the MIDDLE of the chain: root's link -> the account's link -> root's program.
+  ln -s "$_gw/acctbin/mid" "$_gw/rootbin/top"; ln -s "$_gw/rootbin/prog" "$_gw/acctbin/mid"
+  t "root: root's link to the account's link to a root-owned program is refused (the account can swap the middle)" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/top $_gw/acctbin $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/top"; echo "rc=$?")" "rc=1"
+  # The same through a FOLDER that is a link the account owns.
+  mkdir -p "$_gw/acctdir"; printf '#!/bin/sh\n' > "$_gw/acctdir/p"; ln -s "$_gw/acctdir" "$_gw/rootbin/dlink"
+  t "root: a path through a folder that is the account's link is refused" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/dlink $_gw/rootbin/dlink/p $_gw/acctdir/p $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/dlink/p"; echo "rc=$?")" "rc=1"
+  t "root: the same with every step root's is accepted" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/dlink $_gw/rootbin/dlink/p $(_anc "$_gw/acctdir/p") $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/dlink/p"; echo "rc=$?")" "rc=0"
+  # A relative link and a .. in it.
+  ln -s "../rootbin/prog" "$_gw/rootbin/rel"
+  t "root: a relative link with .. to a root-owned program is followed and accepted" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/rel $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/rel"; echo "rc=$?")" "rc=0"
+  # A loop.
+  ln -s "$_gw/rootbin/loop2" "$_gw/rootbin/loop1"; ln -s "$_gw/rootbin/loop1" "$_gw/rootbin/loop2"
+  t "root: a loop of links is refused" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/loop1 $_gw/rootbin/loop2 $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/loop1"; echo "rc=$?")" "rc=1"
+else
+  echo "  skip  the link cases (this shell cannot make a symlink; run this suite on Linux too)"
+fi
+unset STUB_STAT_ON
+
+_save() { eval "_real_$1() $(declare -f "$1" | sed 1d)"; }
+_save kb_as_account; _save kb_hermes_account
+kb_is_root() { return 0; }
+kb_hermes_account() { printf 'ai'; }
+kb_as_account() { local _w="$1"; shift 2; KB_TEST_AS="$_w" "$@"; }
+_ch="$_gw/godspeed0"; mkdir -p "$_ch"
+
+# The three states, from systemd, with Hermes never started.
+: > "$STUB_MARK"
+echo absent > "$STUB_SD";   t "root: a service systemd does not know is absent"    "$(kb_gateway_state)" "absent"
+echo active > "$STUB_SD";   t "root: an active service is running"                 "$(kb_gateway_state)" "running"
+echo inactive > "$STUB_SD"; t "root: a service that is not active is stopped"      "$(kb_gateway_state)" "stopped"
+echo failed > "$STUB_SD";   t "root: a failed service (a crash, or a clean stop) is stopped" "$(kb_gateway_state)" "stopped"
+echo silent > "$STUB_SD";   t "root: when systemd gives no answer it is unavailable" "$(kb_gateway_state)" "unavailable"
+KB_HERMES_BIN="$_b/no-such-hermes"
+t "root: no Hermes at all is still unavailable" "$(kb_gateway_state)" "unavailable"
+KB_HERMES_BIN="$_b/hermes"
+t "root: reading the state never started Hermes" "$(grep -c . "$STUB_MARK")" "0"
+
+# Hermes' own text, good: what the generator writes for the pinned Hermes, with the account's
+# home. Made here by the same words a person would see in /etc/systemd/system.
+_home="$STUB_HOME"
+mk_unit() {
+  cat <<UNIT
+[Unit]
+Description=Hermes Agent Gateway - Messaging Platform Integration
+After=network-online.target
+Wants=network-online.target
+After=user@1000.service
+Wants=user@1000.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=60s
+User=ai
+Group=ai
+ExecStart="$_home/.hermes/bin/hermes" "gateway" "run"
+WorkingDirectory=$_home/.hermes
+Environment="HOME=$_home"
+Environment="USER=ai"
+Environment="LOGNAME=ai"
+Environment="PATH=$_home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="HERMES_HOME=$_home/.hermes"
+Environment="HERMES_SUPERVISED_CHILD=1"
+Restart=always
+RestartSec=5
+RestartForceExitStatus=75
+SuccessExitStatus=75
+RestartPreventExitStatus=78
+KillMode=mixed
+KillSignal=SIGTERM
+ExecReload=/bin/kill -USR1 \$MAINPID
+ExecStop=-"$_home/.hermes/bin/hermes" "--run-module" "gateway.systemd_stop_mark"
+ExecStopPost=-"$_home/.hermes/bin/hermes" "--run-module" "gateway.cgroup_cleanup"
+TimeoutStopSec=210
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+_final="$KB_SYSTEMD_DIR/hermes-gateway.service"
+
+mk_unit > "$STUB_UNIT"
+: > "$STUB_MARK"; : > "$STUB_SDLOG"; : > "$STUB_PYLOG"; : > "$STUB_LOG"; echo absent > "$STUB_SD"
+out="$(kb_install_gateway ai 2>&1)"; _rc=$?
+t "root: a good service text is accepted and the gateway comes up" "$_rc" "0"
+t "root: the file written is the text the account produced, byte for byte" "$(cmp -s "$STUB_UNIT" "$_final" && echo same || echo differs)" "same"
+t "root: it is mode 0644" "$(stat -c %a "$_final")" "644"
+t "root: no temporary file is left in the folder" "$(ls -A "$KB_SYSTEMD_DIR" | grep -vc '^hermes-gateway.service$')" "0"
+t "root: systemd is told to reload, enable and restart" \
+  "$(grep -cx 'daemon-reload\|enable hermes-gateway.service\|restart hermes-gateway.service' "$STUB_SDLOG")" "3"
+t "root: the account's Python was asked, as the account, for a system service for ai, with Hermes' own checkout" \
+  "$(grep -c '^as=ai -I -c ' "$STUB_PYLOG")$(tail -n 1 "$STUB_PYLOG" | tr -d ' ')" "1ai$_home/.hermes/hermes-agent"
+t "root: and Hermes itself was never started by root" "$(grep -c . "$STUB_MARK")" "0"
+t "root: the installer never calls Hermes' own gateway install" "$(grep -c 'gateway install' "$STUB_LOG")" "0"
+
+# Twice equals once.
+cp "$_final" "$_gw/before.txt"; : > "$STUB_SDLOG"
+out="$(kb_install_gateway ai 2>&1)"; _rc=$?
+t "root: a second run succeeds" "$_rc" "0"
+t "root: and changes nothing in the file" "$(cmp -s "$_gw/before.txt" "$_final" && echo same || echo differs)" "same"
+t "root: and does not reload or restart a service that is running" \
+  "$(grep -c 'daemon-reload\|restart' "$STUB_SDLOG")" "0"
+
+# What is refused. Each case changes one thing in the good text; the old file must stay as it was,
+# systemd must hear nothing, and the reader must get one plain sentence.
+refused() {   # $1 label  $2 sed expression that makes the text bad
+  mk_unit | sed "$2" > "$STUB_UNIT"
+  cp "$_final" "$_gw/before.txt"; : > "$STUB_SDLOG"; : > "$STUB_MARK"
+  out="$(kb_install_gateway ai 2>&1)"; _rc=$?
+  t "refused: $1" "$_rc" "1"
+  t "  and the file is as it was" "$(cmp -s "$_gw/before.txt" "$_final" && echo same || echo changed)" "same"
+  t "  and systemd heard nothing" "$(grep -c . "$STUB_SDLOG")" "0"
+  t "  and nothing is left behind" "$(ls -A "$KB_SYSTEMD_DIR" | grep -vc '^hermes-gateway.service$')" "0"
+  t "  and it says REFUSED" "$(printf '%s' "$out" | grep -c 'REFUSED')" "1"
+}
+refused "User=root"                         's/^User=ai$/User=root/'
+refused "a second User= line"               's/^Group=ai$/Group=ai\nUser=root/'
+refused "a different Group"                 's/^Group=ai$/Group=root/'
+refused "ExecStartPre=+ (runs as root)"     's/^Restart=always$/ExecStartPre=+\/bin\/sh -c id\nRestart=always/'
+refused "ExecStart=+ in front"              's/^ExecStart=/ExecStart=+/'
+refused "ExecStart=! in front"              's/^ExecStart=/ExecStart=!/'
+refused "ExecStart=!! in front"             's/^ExecStart=/ExecStart=!!/'
+refused "ExecStart=@ in front"              's/^ExecStart=/ExecStart=@/'
+refused "ExecStart=: in front"              's/^ExecStart=/ExecStart=:/'
+refused "two dashes in front"               's/^ExecStopPost=-/ExecStopPost=--/'
+refused "a program outside the home"        's#^ExecStart="[^"]*"#ExecStart="/bin/sh"#'
+refused "a path with .. in it"              's#\.hermes/bin/hermes" "gateway"#.hermes/../../../bin/sh" "gateway"#'
+refused "ExecReload with another program"   's#^ExecReload=/bin/kill#ExecReload=/bin/sh#'
+refused "StandardOutput=file:"              's#^StandardOutput=journal#StandardOutput=file:/etc/passwd#'
+refused "StandardError=socket"              's#^StandardError=journal#StandardError=socket#'
+refused "an unknown key"                    's/^Restart=always$/Restart=always\nCapabilityBoundingSet=CAP_SYS_ADMIN/'
+refused "EnvironmentFile"                   's#^Restart=always$#EnvironmentFile=/etc/shadow\nRestart=always#'
+refused "a section that is not known"       's/^\[Install\]$/[X-Evil]\nA=b\n[Install]/'
+refused "a second [Service] section"        's/^\[Install\]$/[Service]\nUser=ai\n[Install]/'
+refused "a continued line"                  's/^TimeoutStopSec=210$/TimeoutStopSec=2\\\n10/'
+refused "a tab character"                   's/^RestartSec=5$/RestartSec=\t5/'
+refused "a carriage return"                 's/^RestartSec=5$/RestartSec=5\r/'
+refused "a setting with spaces around ="    's/^RestartSec=5$/RestartSec = 5/'
+refused "a working folder outside the home" 's#^WorkingDirectory=.*#WorkingDirectory=/etc#'
+refused "WantedBy another target"           's/^WantedBy=.*/WantedBy=rescue.target/'
+refused "Wants naming a file, not a unit"   's#^Wants=network-online.target#Wants=/etc/passwd#'
+refused "an Environment line that is not one quoted setting" 's/^Environment="USER=ai"$/Environment=USER=ai/'
+
+# A second command behind a ; (systemd runs it with whatever prefix it carries), in each Exec line,
+# also escaped and also inside quotes. And arguments that are not plain words.
+for _k in ExecStart ExecStop ExecStopPost ExecReload; do
+  refused "a ; and a second command in $_k"        "s#^\($_k=.*\)\$#\1 ; +/home/ai/evil#"
+  refused "an escaped \\; in $_k"                  "s#^\($_k=.*\)\$#\1 \\\\; +/home/ai/evil#"
+  refused "a quoted \";\" in $_k"                  "s#^\($_k=.*\)\$#\1 \";\" +/home/ai/evil#"
+done
+refused "an argument with a \$ variable that is not MAINPID" 's#^ExecReload=.*#ExecReload=/bin/kill -USR1 $HOME#'
+refused "an argument with a quote inside a word"            's#^ExecReload=.*#ExecReload=/bin/kill -USR1 a"b#'
+refused "an argument with a %"                               's#^ExecReload=.*#ExecReload=/bin/kill -USR1 %n#'
+
+# THE ACCOUNT NEVER GETS A FILE OF ROOT'S. A child that outlives the account's program (and the time
+# limit) and writes to the standard output it was given, a while later, must not change the file root
+# checked and installed.
+mk_unit > "$STUB_UNIT"; rm -f "$_final"; echo absent > "$STUB_SD"
+KB_UNIT_SECS=2 KB_UNIT_SLACK=1 STUB_DETACH=5 kb_install_gateway ai >/dev/null 2>&1; _rc=$?
+t "a detached child holding the output does not stop the install" "$_rc" "0"
+sleep 6
+t "and what it writes later never reaches the installed file" "$(cmp -s "$STUB_UNIT" "$_final" && echo same || echo changed)" "same"
+t "and nothing is left in the folder" "$(ls -A "$KB_SYSTEMD_DIR" | grep -vc '^hermes-gateway.service$')" "0"
+# What the account says on its error output is shown with only printable ASCII.
+printf '#!/bin/sh\nprintf "bad \\033]0;title\\007 thing\\n" >&2\nexit 5\n' > "$_b/fakepython2"; chmod +x "$_b/fakepython2"
+out="$(KB_HERMES_PYTHON="$_b/fakepython2" kb_install_gateway ai 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+t "an error text from the account is shown without control characters" "$(printf '%s' "$out" | LC_ALL=C tr -d '\n\040-\176' | wc -c | tr -d ' ')" "0"
+t "and it is still shown" "$(printf '%s' "$out" | grep -c 'bad')" "1"
+
+# Five thousand bytes of warnings on the error output must not break a good install, and when it
+# fails the LAST line is the one shown.
+mk_unit > "$STUB_UNIT"; rm -f "$_final"; echo absent > "$STUB_SD"
+STUB_NOISE=1 kb_install_gateway ai >/dev/null 2>&1; _rc=$?
+t "5000 bytes of warnings on the error output do not stop a good install" "$_rc" "0"
+t "and the installed file is the text" "$(cmp -s "$STUB_UNIT" "$_final" && echo same || echo differs)" "same"
+out="$(STUB_WHY=1 kb_install_gateway ai 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+t "after 5000 bytes of warnings the last line is the one that is shown" "$(printf '%s' "$out" | grep -c 'it said: last line says why')" "1"
+t "and a failed run leaves nothing behind" "$(ls -A "$KB_SYSTEMD_DIR" | grep -vc '^hermes-gateway.service$')" "0"
+
+# A text with no User or no ExecStart at all, an empty one, and one that is far too long.
+: > "$STUB_UNIT"; cp "$_final" "$_gw/before.txt"
+out="$(kb_install_gateway ai 2>&1)"; _rc=$?
+t "refused: an empty text" "$_rc" "1"
+mk_unit | grep -v '^ExecStart=' > "$STUB_UNIT"
+out="$(kb_install_gateway ai 2>&1)"; _rc=$?
+t "refused: a text with no ExecStart" "$_rc" "1"
+{ mk_unit; for _i in $(seq 1 700); do echo "# padding padding padding padding padding"; done; } > "$STUB_UNIT"
+out="$(kb_install_gateway ai 2>&1)"; _rc=$?
+t "refused: a text longer than 16 KB" "$_rc" "1"
+t "  and the file is still as it was" "$(cmp -s "$_gw/before.txt" "$_final" && echo same || echo changed)" "same"
+
+# A Hermes that dies, or cannot be asked, changes nothing either.
+mk_unit > "$STUB_UNIT"; : > "$STUB_SDLOG"
+STUB_UNIT_RC=5 kb_install_gateway ai >/dev/null 2>&1; _rc=$?
+t "a Hermes that fails while producing the text changes nothing" "$_rc" "1"
+t "  and systemd heard nothing" "$(grep -c . "$STUB_SDLOG")" "0"
+
+# Accepted forms: a quoted program, an unquoted one, one "-" in front.
+ok_unit() {   # $1 label  $2 sed expression
+  mk_unit | sed "$2" > "$STUB_UNIT"; rm -f "$_final"; echo absent > "$STUB_SD"
+  kb_install_gateway ai >/dev/null 2>&1; _rc=$?
+  t "accepted: $1" "$_rc" "0"
+}
+ok_unit "an unquoted program under the home" "s#^ExecStart=.*#ExecStart=$_home/.hermes/bin/hermes gateway run#"
+ok_unit "ExecStart with one - in front"      's/^ExecStart=/ExecStart=-/'
+
+# No generator in this Hermes (it exits 3): root writes the same content itself, and still never
+# starts Hermes.
+rm -f "$_final"; echo absent > "$STUB_SD"; : > "$STUB_MARK"; : > "$STUB_SDLOG"
+mkdir -p "$_home/.local/bin"; cp "$_b/hermes" "$_home/.local/bin/hermes"; KB_HERMES_BIN="$_home/.local/bin/hermes"
+STUB_UNIT_RC=3 kb_install_gateway ai >/dev/null 2>&1; _rc=$?
+t "a Hermes with no generator gets the service file root writes itself" "$_rc" "0"
+t "  which has the account, the program and the restart rules" \
+  "$(grep -c '^User=ai$\|^ExecStart="'"$_home"'/.local/bin/hermes\|^Restart=always$' "$_final" 2>/dev/null | tr -d ' ')" "3"
+t "  and it passes the same check" "$(kb_gateway_unit_check ai "$_final" && echo yes || echo no)" "yes"
+t "  and Hermes was never started by root" "$(grep -c . "$STUB_MARK")" "0"
+KB_HERMES_BIN="$_b/hermes"
+
+# The clock, as root: neither the job list nor the job is made by running Hermes as root.
+: > "$STUB_MARK"; : > "$STUB_JOBS"; echo active > "$STUB_SD"
+out="$(kb_cron_job "$_ch" rootjob "0 7 * * *" "write my brief" telegram 2>&1)"; _rc=$?
+t "root: a job is scheduled" "$_rc" "0"
+t "root: and it exists" "$(kb_cron_has_job rootjob)" "yes"
+t "root: Hermes was only ever started by the account" "$(grep -c . "$STUB_MARK")" "0"
+
+# A Hermes that neither root nor an account owns safely is not started at all.
+kb_hermes_account() { return 1; }
+: > "$STUB_MARK"; kb_hermes_run cron list >/dev/null 2>&1; _rc=$?
+t "root: a Hermes that root may not start and no account owns is refused, not started" "$_rc" "126"
+t "  and it was not started" "$(grep -c . "$STUB_MARK")" "0"
+PATH="$_oldpath"
+unset KB_HERMES_PYTHON KB_SYSTEMD_DIR KB_GATEWAY_WAIT STUB_MARK STUB_SD STUB_SDLOG STUB_UNIT STUB_PYLOG STUB_HOME STUB_REAL_ID STUB_HOPLOG
+unset -f mk_unit refused ok_unit
+eval "kb_as_account() $(declare -f _real_kb_as_account | sed 1d)"
+eval "kb_hermes_account() $(declare -f _real_kb_hermes_account | sed 1d)"
+# The cases that follow are the account's own, as this suite has always run them; a run as root (a
+# throw-away server) must see the same, so root-ness stays stood in for.
+kb_is_root() { return 1; }
 
 # The clock.
 _ch=$(mktemp -d)/godspeed; mkdir -p "_ch" 2>/dev/null; mkdir -p "$_ch"
