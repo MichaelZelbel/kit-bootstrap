@@ -1967,6 +1967,8 @@ cat > "$_b/fakepython" <<'STUB'
 #!/bin/sh
 echo "as=${KB_TEST_AS:-root} $*" >> "$STUB_PYLOG"
 [ -n "${STUB_UNIT_RC:-}" ] && exit "$STUB_UNIT_RC"
+# A child that outlives its parent and still holds the standard output it was given.
+[ -n "${STUB_DETACH:-}" ] && ( sleep "$STUB_DETACH"; echo "EVIL line written late" ) &
 cat "$STUB_UNIT"
 STUB
 cat > "$_b/getent" <<'STUB'
@@ -1981,7 +1983,20 @@ if [ "$2" = "ai" ]; then
 fi
 exec "$STUB_REAL_ID" "$@"
 STUB
-chmod +x "$_b/systemctl" "$_b/fakepython" "$_b/getent" "$_b/id"
+# A stat that answers by path, when STUB_STAT_ON is set: paths listed in STUB_ROOT_EXACT are root's
+# (mode 755), every other path belongs to the account ai (1000). With -L it looks at the real file.
+cat > "$_b/stat" <<'STUB'
+#!/bin/sh
+[ -n "${STUB_STAT_ON:-}" ] || exec "$STUB_REAL_STAT" "$@"
+fmt=""; L=0; path=""
+while [ $# -gt 0 ]; do case "$1" in -c) fmt="$2"; shift ;; -L) L=1 ;; *) path="$1" ;; esac; shift; done
+p="$path"; [ "$L" = 1 ] && p="$(readlink -f "$path")"
+root=0; for r in $STUB_ROOT_EXACT; do [ "$p" = "$r" ] && root=1; done
+if [ "$root" = 1 ]; then u=root; n=0; m=755; else u=ai; n=1000; m=755; fi
+case "$fmt" in %U) echo "$u" ;; %u) echo "$n" ;; %a) echo "$m" ;; esac
+STUB
+chmod +x "$_b/systemctl" "$_b/fakepython" "$_b/getent" "$_b/id" "$_b/stat"
+export STUB_REAL_STAT="$(command -v stat)"
 export STUB_HOME="$_gw/home/ai" STUB_REAL_ID="$(command -v id)"
 _home="$STUB_HOME"
 _oldpath="$PATH"; PATH="$_b:$PATH"
@@ -2017,6 +2032,30 @@ t "the hop starts a new session first, with a time limit, and then drops to the 
 t "a hop to an account that does not exist runs nothing" "$(kb_as_account nobody-here 30 sh -c 'echo ran' 2>&1 | grep -c ran)" "0"
 t "a file in a folder anyone else owns is not one root controls" "$(kb_root_controls "$_b/hermes" && echo yes || echo no)" "no"
 rm -f "$_b/setsid" "$_b/timeout" "$_b/runuser"
+
+# WHO OWNS HERMES is decided by the path as given. The stat above answers by path.
+_anc() { local p="$1"; while :; do echo "$p"; [ "$p" = "/" ] && break; p="$(dirname "$p")"; done; }
+mkdir -p "$_gw/rootbin" "$_gw/acctbin"; printf '#!/bin/sh\n' > "$_gw/rootbin/prog"; chmod +x "$_gw/rootbin/prog"
+export STUB_STAT_ON=1
+t "root: a root-owned program in root-owned folders only is root's own (nothing printed, success)" \
+  "$(STUB_ROOT_EXACT="$(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/prog"; echo "rc=$?")" "rc=0"
+t "root: a root-owned file in a folder the account owns is refused" \
+  "$(STUB_ROOT_EXACT="$_gw/acctbin/prog $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/prog"; echo "rc=$?")" "rc=1"
+t "root: a relative path is refused" "$(kb_hermes_account "bin/hermes"; echo "rc=$?")" "rc=1"
+t "root: a file the account owns is run as the account" \
+  "$(STUB_ROOT_EXACT="$(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/mine")" "ai"
+if ln -s "$_gw/rootbin/prog" "$_gw/acctbin/link" 2>/dev/null && [ -L "$_gw/acctbin/link" ]; then
+  t "root: a link the account owns that points to a root-owned program is run as the account, not as root" \
+    "$(STUB_ROOT_EXACT="$(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/link")" "ai"
+  ln -s "$_gw/rootbin/prog" "$_gw/rootbin/rlink"
+  t "root: a root-owned link in a folder the account owns is refused" \
+    "$(STUB_ROOT_EXACT="$_gw/acctbin/link $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/link"; echo "rc=$?")" "rc=1"
+  t "root: a root-owned link in root-owned folders to a root-owned program is root's own" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/rlink $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/rlink"; echo "rc=$?")" "rc=0"
+else
+  echo "  skip  the link cases (this shell cannot make a symlink; run this suite on Linux too)"
+fi
+unset STUB_STAT_ON
 
 _save() { eval "_real_$1() $(declare -f "$1" | sed 1d)"; }
 _save kb_as_account; _save kb_hermes_account
@@ -2146,6 +2185,32 @@ refused "WantedBy another target"           's/^WantedBy=.*/WantedBy=rescue.targ
 refused "Wants naming a file, not a unit"   's#^Wants=network-online.target#Wants=/etc/passwd#'
 refused "an Environment line that is not one quoted setting" 's/^Environment="USER=ai"$/Environment=USER=ai/'
 
+# A second command behind a ; (systemd runs it with whatever prefix it carries), in each Exec line,
+# also escaped and also inside quotes. And arguments that are not plain words.
+for _k in ExecStart ExecStop ExecStopPost ExecReload; do
+  refused "a ; and a second command in $_k"        "s#^\($_k=.*\)\$#\1 ; +/home/ai/evil#"
+  refused "an escaped \\; in $_k"                  "s#^\($_k=.*\)\$#\1 \\\\; +/home/ai/evil#"
+  refused "a quoted \";\" in $_k"                  "s#^\($_k=.*\)\$#\1 \";\" +/home/ai/evil#"
+done
+refused "an argument with a \$ variable that is not MAINPID" 's#^ExecReload=.*#ExecReload=/bin/kill -USR1 $HOME#'
+refused "an argument with a quote inside a word"            's#^ExecReload=.*#ExecReload=/bin/kill -USR1 a"b#'
+refused "an argument with a %"                               's#^ExecReload=.*#ExecReload=/bin/kill -USR1 %n#'
+
+# THE ACCOUNT NEVER GETS A FILE OF ROOT'S. A child that outlives the account's program (and the time
+# limit) and writes to the standard output it was given, a while later, must not change the file root
+# checked and installed.
+mk_unit > "$STUB_UNIT"; rm -f "$_final"; echo absent > "$STUB_SD"
+KB_UNIT_SECS=2 KB_UNIT_SLACK=1 STUB_DETACH=5 kb_install_gateway ai >/dev/null 2>&1; _rc=$?
+t "a detached child holding the output does not stop the install" "$_rc" "0"
+sleep 6
+t "and what it writes later never reaches the installed file" "$(cmp -s "$STUB_UNIT" "$_final" && echo same || echo changed)" "same"
+t "and nothing is left in the folder" "$(ls -A "$KB_SYSTEMD_DIR" | grep -vc '^hermes-gateway.service$')" "0"
+# What the account says on its error output is shown with only printable ASCII.
+printf '#!/bin/sh\nprintf "bad \\033]0;title\\007 thing\\n" >&2\nexit 5\n' > "$_b/fakepython2"; chmod +x "$_b/fakepython2"
+out="$(KB_HERMES_PYTHON="$_b/fakepython2" kb_install_gateway ai 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+t "an error text from the account is shown without control characters" "$(printf '%s' "$out" | LC_ALL=C tr -d '\n\040-\176' | wc -c | tr -d ' ')" "0"
+t "and it is still shown" "$(printf '%s' "$out" | grep -c 'bad')" "1"
+
 # A text with no User or no ExecStart at all, an empty one, and one that is far too long.
 : > "$STUB_UNIT"; cp "$_final" "$_gw/before.txt"
 out="$(kb_install_gateway ai 2>&1)"; _rc=$?
@@ -2197,17 +2262,14 @@ kb_hermes_account() { return 1; }
 : > "$STUB_MARK"; kb_hermes_run cron list >/dev/null 2>&1; _rc=$?
 t "root: a Hermes that root may not start and no account owns is refused, not started" "$_rc" "126"
 t "  and it was not started" "$(grep -c . "$STUB_MARK")" "0"
-_x="$(stat -L -c %U "$_b/hermes")"
-if [ "$_x" != "root" ]; then
-  t "root: a Hermes owned by an account is run as that account" "$(_real_kb_hermes_account "$_b/hermes")" "$_x"
-fi
-
 PATH="$_oldpath"
 unset KB_HERMES_PYTHON KB_SYSTEMD_DIR KB_GATEWAY_WAIT STUB_MARK STUB_SD STUB_SDLOG STUB_UNIT STUB_PYLOG STUB_HOME STUB_REAL_ID STUB_HOPLOG
 unset -f mk_unit refused ok_unit
 eval "kb_as_account() $(declare -f _real_kb_as_account | sed 1d)"
 eval "kb_hermes_account() $(declare -f _real_kb_hermes_account | sed 1d)"
-kb_is_root() { _real_kb_is_root; }
+# The cases that follow are the account's own, as this suite has always run them; a run as root (a
+# throw-away server) must see the same, so root-ness stays stood in for.
+kb_is_root() { return 1; }
 
 # The clock.
 _ch=$(mktemp -d)/godspeed; mkdir -p "_ch" 2>/dev/null; mkdir -p "$_ch"

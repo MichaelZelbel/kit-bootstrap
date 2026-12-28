@@ -1297,48 +1297,71 @@ kb_hermes_approvals_selfcheck() {
 # self-check hop with `sudo -n -u` for the same reason; this is the same rule for the
 # installer.
 
-# kb_as_account <user> <seconds> <command...>
+# kb_as_account_fed <user> <seconds> <command...>
 # Runs a command as another account, from root, in a way that gives it nothing of root's.
 #   setsid        no controlling terminal, so the program cannot push keystrokes into root's
-#                 terminal (TIOCSTI) and run them there once it has gone
+#                 terminal (TIOCSTI) and run them there once it has gone. (Ubuntu 24.04's kernel
+#                 has that call switched off anyway; setsid keeps older ones safe too.)
 #   env -i        none of root's environment, only a home, a name and a short PATH
-#   </dev/null    nothing to read from root's terminal
 #   timeout       a hung program ends, and so does whatever it started
-# The output stays on the caller's standard output and standard error.
-kb_as_account() {
+# Standard input is the caller's own pipe (values for the account to write, never on a command
+# line); a terminal is refused. The output stays on the caller's standard output and error.
+# NEVER point that output at a file root cares about: the account would keep the file open for as
+# long as it likes. Read it through a pipe (kb_install_gateway does).
+kb_as_account_fed() {
   local who="${1:-}" secs="${2:-}" home
   [ -n "$who" ] && [ -n "$secs" ] || return 1
   shift 2
+  [ -t 0 ] && return 1
   home="$(getent passwd "$who" 2>/dev/null | cut -d: -f6)"
   [ -n "$home" ] && [ -d "$home" ] || return 1
   setsid -w timeout --kill-after=10 "$secs" \
     runuser -u "$who" -- env -i HOME="$home" USER="$who" LOGNAME="$who" \
-      PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 "$@" </dev/null
+      PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 "$@"
 }
 
-# kb_root_controls <path>
-# True when the path, the real file behind it and every folder above it belong to root and
-# nobody else can write there. Only such a file is safe for root to start.
-kb_root_controls() {
-  local p mode owner
-  p="$(readlink -f "$1" 2>/dev/null)" && [ -n "$p" ] || return 1
+# kb_as_account <user> <seconds> <command...>: the same, with nothing to read (standard input is
+# /dev/null, so nothing of root's terminal reaches it).
+kb_as_account() { kb_as_account_fed "$@" </dev/null; }
+
+# kb_root_chain <path>
+# True when the path as written and every folder above it, as written, belong to root and nobody
+# else can write there (a link only has to be root's: its own mode means nothing).
+kb_root_chain() {
+  local p="${1:-}" mode owner
+  case "$p" in /*) ;; *) return 1 ;; esac
   while :; do
-    owner="$(stat -c %u "$p" 2>/dev/null)" && mode="$(stat -c %a "$p" 2>/dev/null)" || return 1
+    owner="$(stat -c %u "$p" 2>/dev/null)" || return 1
     [ "$owner" = "0" ] || return 1
-    [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+    if [ ! -L "$p" ]; then
+      mode="$(stat -c %a "$p" 2>/dev/null)" || return 1
+      [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+    fi
     [ "$p" = "/" ] && return 0
     p="$(dirname "$p")"
   done
 }
 
+# kb_root_controls <path>
+# The same for the real file behind the path.
+kb_root_controls() {
+  local p
+  p="$(readlink -f "$1" 2>/dev/null)" && [ -n "$p" ] || return 1
+  kb_root_chain "$p"
+}
+
 # kb_hermes_account <hermes>
-# Which account Hermes belongs to: prints its name, or nothing when it is root's own (all of
-# it root-controlled). Fails when it is neither, which is a file root must not start at all.
+# Which account Hermes belongs to, decided by the path AS GIVEN (that is what gets started, and
+# the account can swap a link it owns for another at any moment): prints the owner of the file
+# or link itself when that is not root. When it is root's, prints nothing and succeeds only if
+# the path, every folder above it, the real file behind it and every folder above that are all
+# root's and nobody else can write there. Otherwise it fails: root must not start that file.
 kb_hermes_account() {
   local bin="${1:-}" owner
-  owner="$(stat -L -c %U "$bin" 2>/dev/null)" || return 1
+  case "$bin" in /*) ;; *) return 1 ;; esac
+  owner="$(stat -c %U "$bin" 2>/dev/null)" || return 1
   if [ "$owner" != "root" ]; then printf '%s' "$owner"; return 0; fi
-  kb_root_controls "$bin" || return 1
+  kb_root_chain "$bin" && kb_root_controls "$bin" || return 1
   return 0
 }
 
@@ -1454,7 +1477,7 @@ kb_gateway_unit_check() {
   if [ "$(LC_ALL=C tr -d '\n\040-\176' < "$file" | wc -c | tr -d ' ')" != "0" ]; then
     KB_UNIT_WHY="the service text holds a control or non-ASCII character"; return 1
   fi
-  local re_prog='^"([^"\\%$]+)"( .*)?$' re_prog2='^(/[^ "\\%$]+)( .*)?$' re_env='^"[A-Za-z_][A-Za-z0-9_]*=([^"\\]|\\.)*"$'
+  local re_prog='^"([^"\\%$]+)"( .*)?$' re_prog2='^(/[^ "\\%$]+)( .*)?$' re_env='^"[A-Za-z_][A-Za-z0-9_]*=([^"\\]|\\.)*"$' re_arg='^ ("[^"\\%$;]*"|[A-Za-z0-9_./=:,-]+|\$MAINPID)( .*)?$' args
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n+1))
     case "$line" in
@@ -1506,6 +1529,14 @@ kb_gateway_unit_check() {
         if [[ "$rest" =~ $re_prog ]]; then path="${BASH_REMATCH[1]}"
         elif [[ "$rest" =~ $re_prog2 ]]; then path="${BASH_REMATCH[1]}"
         else KB_UNIT_WHY="line $n: the program on $key must be a full path, with at most one - in front"; return 1; fi
+        # No second command behind a ; and nothing in the arguments systemd would treat as more than a
+        # word: a quoted word, a plain word, or $MAINPID.
+        case "$val" in *';'*) KB_UNIT_WHY="line $n has a ; in it, and a second command is not allowed"; return 1 ;; esac
+        args="${rest#\"$path\"}"; [ "$args" = "$rest" ] && args="${rest#"$path"}"
+        while [ -n "$args" ]; do
+          [[ "$args" =~ $re_arg ]] || { KB_UNIT_WHY="line $n has an argument that is not a plain word: $line"; return 1; }
+          args="${BASH_REMATCH[2]}"
+        done
         case "$path" in
           /bin/kill) ;;
           "$home"/*)
@@ -1629,7 +1660,7 @@ sys.stdout.write(text)
 # AND THE RESULT IS VERIFIED BY ASKING SYSTEMD WHETHER IT RUNS, not by the exit status of a
 # command. Those are different questions and only the second one matters to the reader.
 kb_install_gateway() {
-  local user="${1:-}" state dir final tmp errf bin py src home rc changed=1 i waited why
+  local user="${1:-}" state dir final tmp errf bin py src home rc changed=1 i waited why secs slack
   [ -n "$user" ] || { warn "kb_install_gateway needs the account the service runs as"; return 1; }
   kb_hermes_here || {
     ok "clock: Hermes is not on this machine yet, so there is no gateway to install."
@@ -1648,19 +1679,27 @@ kb_install_gateway() {
   tmp="$(mktemp "$dir/.hermes-gateway.service.XXXXXX")" || { warn "clock: could not make a temporary file in $dir. Nothing was changed."; return 1; }
   errf="$(mktemp)" || { rm -f "$tmp"; return 1; }
 
-  # 1. The account writes the text. The redirect is root's, into root's own file.
+  # 1. The account writes the text, and root READS it through a pipe. Never hand the account a file
+  # root opened: a child of it that detaches would keep that file open past the time limit and could
+  # rewrite it after the check. The readers (dd, one byte at a time, because a killed head loses what it had not yet flushed) are limited in size and time, so a child that holds the
+  # pipe open cannot make root wait for ever, and what is written to a closed pipe goes nowhere.
   py="$(kb_hermes_python "$bin")" || py=""
   rc=3
   if [ -n "$py" ]; then
     # Hermes' own checkout, where its installer puts it.
     src="${KB_HERMES_SOURCE:-$home/.hermes/hermes-agent}"
-    kb_as_account "$user" 120 "$py" -I -c "$KB_UNIT_PY" "$user" "$src" > "$tmp" 2>"$errf"; rc=$?
+    secs="${KB_UNIT_SECS:-120}"; slack="${KB_UNIT_SLACK:-15}"
+    kb_as_account "$user" "$secs" "$py" -I -c "$KB_UNIT_PY" "$user" "$src" \
+      2> >(timeout "$((secs + slack))" dd bs=1 count=2000 status=none of="$errf") \
+      | timeout "$((secs + slack))" dd bs=1 count=16385 status=none of="$tmp"
+    rc="${PIPESTATUS[0]}"
+    wait
   fi
   case "$rc" in
     0) ;;
     3) # No generator in this Hermes: the same content, written here.
        kb_gateway_unit_fallback "$user" "$home" "$bin" > "$tmp" ;;
-    *) why="$(tail -n 1 "$errf" 2>/dev/null | cut -c1-200)"
+    *) why="$(tail -n 1 "$errf" 2>/dev/null | LC_ALL=C tr -cd '\040-\176' | cut -c1-200)"
        rm -f "$tmp" "$errf"
        warn "clock: Hermes could not produce its service file for $user (exit $rc${why:+, it said: $why}). Nothing was changed."
        return 1 ;;
