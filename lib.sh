@@ -440,10 +440,17 @@ reexec_as_user() {
       || die "Could not create the account '$target'."
   fi
 
-  local carry="/home/$target/.kit-bootstrap-resume.sh"
-  curl -fsSL "$KB_SELF_URL" -o "$carry" || die "Could not re-download this installer to hand it to '$target'."
-  chown "$target":"$target" "$carry"
-  chmod 0755 "$carry"
+  # The account writes its own copy; root never does. On a second run that account belongs to an assistant
+  # that has been at work: it could have put a link at this name, and a root that writes and then gives the
+  # file away would overwrite, and hand over, whatever the link points to.
+  local home carry fresh
+  home="$(getent passwd "$target" 2>/dev/null | cut -d: -f6)"; [ -n "$home" ] || home="/home/$target"
+  carry="$home/.kit-bootstrap-resume.sh"
+  fresh="$(mktemp)" || die "Could not make a temporary file for this installer."
+  curl -fsSL "$KB_SELF_URL" -o "$fresh" || die "Could not re-download this installer to hand it to '$target'."
+  su - "$target" -c "rm -f '$carry' && cat > '$carry' && chmod 0755 '$carry'" < "$fresh" \
+    || die "Could not hand this installer to '$target'."
+  rm -f "$fresh"
 
   log "Switching to the '$target' account. Everything from here runs without root."
   # Hand the terminal over. After this the new user cannot OPEN /dev/tty, because
