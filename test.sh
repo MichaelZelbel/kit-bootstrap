@@ -1967,6 +1967,9 @@ cat > "$_b/fakepython" <<'STUB'
 #!/bin/sh
 echo "as=${KB_TEST_AS:-root} $*" >> "$STUB_PYLOG"
 [ -n "${STUB_UNIT_RC:-}" ] && exit "$STUB_UNIT_RC"
+# A generator that is noisy on its error output, and one that says why it failed last.
+[ -n "${STUB_NOISE:-}" ] && yes "a warning of no importance" | head -c 5000 >&2
+[ -n "${STUB_WHY:-}" ] && { yes "a warning of no importance" | head -c 5000 >&2; echo >&2; echo "last line says why" >&2; exit 1; }
 # A child that outlives its parent and still holds the standard output it was given.
 [ -n "${STUB_DETACH:-}" ] && ( sleep "$STUB_DETACH"; echo "EVIL line written late" ) &
 cat "$STUB_UNIT"
@@ -2052,6 +2055,24 @@ if ln -s "$_gw/rootbin/prog" "$_gw/acctbin/link" 2>/dev/null && [ -L "$_gw/acctb
     "$(STUB_ROOT_EXACT="$_gw/acctbin/link $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/acctbin/link"; echo "rc=$?")" "rc=1"
   t "root: a root-owned link in root-owned folders to a root-owned program is root's own" \
     "$(STUB_ROOT_EXACT="$_gw/rootbin/rlink $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/rlink"; echo "rc=$?")" "rc=0"
+  # A link in the MIDDLE of the chain: root's link -> the account's link -> root's program.
+  ln -s "$_gw/acctbin/mid" "$_gw/rootbin/top"; ln -s "$_gw/rootbin/prog" "$_gw/acctbin/mid"
+  t "root: root's link to the account's link to a root-owned program is refused (the account can swap the middle)" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/top $_gw/acctbin $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/top"; echo "rc=$?")" "rc=1"
+  # The same through a FOLDER that is a link the account owns.
+  mkdir -p "$_gw/acctdir"; printf '#!/bin/sh\n' > "$_gw/acctdir/p"; ln -s "$_gw/acctdir" "$_gw/rootbin/dlink"
+  t "root: a path through a folder that is the account's link is refused" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/dlink $_gw/rootbin/dlink/p $_gw/acctdir/p $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/dlink/p"; echo "rc=$?")" "rc=1"
+  t "root: the same with every step root's is accepted" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/dlink $_gw/rootbin/dlink/p $(_anc "$_gw/acctdir/p") $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/dlink/p"; echo "rc=$?")" "rc=0"
+  # A relative link and a .. in it.
+  ln -s "../rootbin/prog" "$_gw/rootbin/rel"
+  t "root: a relative link with .. to a root-owned program is followed and accepted" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/rel $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/rel"; echo "rc=$?")" "rc=0"
+  # A loop.
+  ln -s "$_gw/rootbin/loop2" "$_gw/rootbin/loop1"; ln -s "$_gw/rootbin/loop1" "$_gw/rootbin/loop2"
+  t "root: a loop of links is refused" \
+    "$(STUB_ROOT_EXACT="$_gw/rootbin/loop1 $_gw/rootbin/loop2 $(_anc "$_gw/rootbin/prog")" kb_hermes_account "$_gw/rootbin/loop1"; echo "rc=$?")" "rc=1"
 else
   echo "  skip  the link cases (this shell cannot make a symlink; run this suite on Linux too)"
 fi
@@ -2210,6 +2231,16 @@ printf '#!/bin/sh\nprintf "bad \\033]0;title\\007 thing\\n" >&2\nexit 5\n' > "$_
 out="$(KB_HERMES_PYTHON="$_b/fakepython2" kb_install_gateway ai 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
 t "an error text from the account is shown without control characters" "$(printf '%s' "$out" | LC_ALL=C tr -d '\n\040-\176' | wc -c | tr -d ' ')" "0"
 t "and it is still shown" "$(printf '%s' "$out" | grep -c 'bad')" "1"
+
+# Five thousand bytes of warnings on the error output must not break a good install, and when it
+# fails the LAST line is the one shown.
+mk_unit > "$STUB_UNIT"; rm -f "$_final"; echo absent > "$STUB_SD"
+STUB_NOISE=1 kb_install_gateway ai >/dev/null 2>&1; _rc=$?
+t "5000 bytes of warnings on the error output do not stop a good install" "$_rc" "0"
+t "and the installed file is the text" "$(cmp -s "$STUB_UNIT" "$_final" && echo same || echo differs)" "same"
+out="$(STUB_WHY=1 kb_install_gateway ai 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+t "after 5000 bytes of warnings the last line is the one that is shown" "$(printf '%s' "$out" | grep -c 'it said: last line says why')" "1"
+t "and a failed run leaves nothing behind" "$(ls -A "$KB_SYSTEMD_DIR" | grep -vc '^hermes-gateway.service$')" "0"
 
 # A text with no User or no ExecStart at all, an empty one, and one that is far too long.
 : > "$STUB_UNIT"; cp "$_final" "$_gw/before.txt"

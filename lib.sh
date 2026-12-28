@@ -1324,44 +1324,55 @@ kb_as_account_fed() {
 # /dev/null, so nothing of root's terminal reaches it).
 kb_as_account() { kb_as_account_fed "$@" </dev/null; }
 
-# kb_root_chain <path>
-# True when the path as written and every folder above it, as written, belong to root and nobody
-# else can write there (a link only has to be root's: its own mode means nothing).
-kb_root_chain() {
-  local p="${1:-}" mode owner
-  case "$p" in /*) ;; *) return 1 ;; esac
-  while :; do
-    owner="$(stat -c %u "$p" 2>/dev/null)" || return 1
-    [ "$owner" = "0" ] || return 1
-    if [ ! -L "$p" ]; then
-      mode="$(stat -c %a "$p" 2>/dev/null)" || return 1
-      [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
-    fi
-    [ "$p" = "/" ] && return 0
-    p="$(dirname "$p")"
-  done
-}
-
 # kb_root_controls <path>
-# The same for the real file behind the path.
+# True when nobody but root can change what this path leads to, at any step. It takes the path
+# component by component from /, looks at every one as it is (an lstat: owner root, and not
+# writable by group or others unless it is a link, whose own mode means nothing), and when a
+# component is a link it puts the link's target in front of what is left and goes on, so a link
+# in the middle of the chain, or a folder that is a link, is judged like the rest. An absolute
+# target starts again at /, a relative one from the folder reached so far, and .. goes up from that
+# (already resolved) folder. At most 40 links; an empty target or a missing part refuses.
 kb_root_controls() {
-  local p
-  p="$(readlink -f "$1" 2>/dev/null)" && [ -n "$p" ] || return 1
-  kb_root_chain "$p"
+  local rest="${1:-}" cur="/" comp next target owner mode links=0
+  case "$rest" in /*) ;; *) return 1 ;; esac
+  owner="$(stat -c %u / 2>/dev/null)" && mode="$(stat -c %a / 2>/dev/null)" || return 1
+  [ "$owner" = "0" ] && [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+  while [ -n "$rest" ]; do
+    comp="${rest%%/*}"
+    if [ "$rest" = "$comp" ]; then rest=""; else rest="${rest#*/}"; fi
+    case "$comp" in
+      ""|.) continue ;;
+      ..) cur="$(dirname "$cur")"; continue ;;
+    esac
+    next="${cur%/}/$comp"
+    owner="$(stat -c %u "$next" 2>/dev/null)" || return 1
+    [ "$owner" = "0" ] || return 1
+    if [ -L "$next" ]; then
+      links=$((links + 1)); [ "$links" -le 40 ] || return 1
+      target="$(readlink "$next" 2>/dev/null)" && [ -n "$target" ] || return 1
+      if [ -n "$rest" ]; then rest="$target/$rest"; else rest="$target"; fi
+      case "$target" in /*) cur="/" ;; esac
+    else
+      mode="$(stat -c %a "$next" 2>/dev/null)" || return 1
+      [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+      cur="$next"
+    fi
+  done
+  return 0
 }
 
 # kb_hermes_account <hermes>
 # Which account Hermes belongs to, decided by the path AS GIVEN (that is what gets started, and
 # the account can swap a link it owns for another at any moment): prints the owner of the file
 # or link itself when that is not root. When it is root's, prints nothing and succeeds only if
-# the path, every folder above it, the real file behind it and every folder above that are all
-# root's and nobody else can write there. Otherwise it fails: root must not start that file.
+# every step of the way to the real file is root's (kb_root_controls). Otherwise it fails: root
+# must not start that file.
 kb_hermes_account() {
   local bin="${1:-}" owner
   case "$bin" in /*) ;; *) return 1 ;; esac
   owner="$(stat -c %U "$bin" 2>/dev/null)" || return 1
   if [ "$owner" != "root" ]; then printf '%s' "$owner"; return 0; fi
-  kb_root_chain "$bin" && kb_root_controls "$bin" || return 1
+  kb_root_controls "$bin" || return 1
   return 0
 }
 
@@ -1660,7 +1671,7 @@ sys.stdout.write(text)
 # AND THE RESULT IS VERIFIED BY ASKING SYSTEMD WHETHER IT RUNS, not by the exit status of a
 # command. Those are different questions and only the second one matters to the reader.
 kb_install_gateway() {
-  local user="${1:-}" state dir final tmp errf bin py src home rc changed=1 i waited why secs slack
+  local user="${1:-}" state dir final tmp errf bin py src home rc changed=1 i waited why secs slack lim
   [ -n "$user" ] || { warn "kb_install_gateway needs the account the service runs as"; return 1; }
   kb_hermes_here || {
     ok "clock: Hermes is not on this machine yet, so there is no gateway to install."
@@ -1688,12 +1699,16 @@ kb_install_gateway() {
   if [ -n "$py" ]; then
     # Hermes' own checkout, where its installer puts it.
     src="${KB_HERMES_SOURCE:-$home/.hermes/hermes-agent}"
-    secs="${KB_UNIT_SECS:-120}"; slack="${KB_UNIT_SLACK:-15}"
-    kb_as_account "$user" "$secs" "$py" -I -c "$KB_UNIT_PY" "$user" "$src" \
-      2> >(timeout "$((secs + slack))" dd bs=1 count=2000 status=none of="$errf") \
-      | timeout "$((secs + slack))" dd bs=1 count=16385 status=none of="$tmp"
-    rc="${PIPESTATUS[0]}"
-    wait
+    secs="${KB_UNIT_SECS:-120}"; slack="${KB_UNIT_SLACK:-15}"; lim="$((secs + slack))"
+    # Three pipes and no file for the account: its output goes to a reader that fills $tmp, its error
+    # output to a reader that keeps the LAST 2000 bytes in $errf, and its exit code travels on a third
+    # descriptor. The account's command gets neither helper descriptor, both readers have ended (or
+    # been killed after $lim seconds) before the next line, and nothing is waited for with a bare wait.
+    rc="$( { { { kb_as_account "$user" "$secs" "$py" -I -c "$KB_UNIT_PY" "$user" "$src" 2>&3 3>&- 4>&-
+                 echo "$?" >&4; } \
+               | timeout "$lim" dd bs=1 count=16385 status=none of="$tmp" 3>&- 4>&-; } 3>&1 >/dev/null \
+             | timeout "$lim" tail -c 2000 > "$errf" 4>&-; } 4>&1 )"
+    case "$rc" in ''|*[!0-9]*) rc=1 ;; esac
   fi
   case "$rc" in
     0) ;;
