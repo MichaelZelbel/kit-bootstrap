@@ -2918,6 +2918,30 @@ t "the Windows finish page says where it is, how to start talking, and where to 
 t "the finish page's label is fitted to those words, so the newsletter line is not cut off" \
   "$(grep -c 'WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);' windows/godspeed-setup.iss)" "1"
 echo
+# reexec_as_user: the account writes its own copy of the installer. Root writing there would follow a
+# link the account had put at that name.
+_rx="$(mktemp -d)"; mkdir -p "$_rx/bin" "$_rx/home" "$_rx/tmp"
+printf 'root-only, must stay\n' > "$_rx/system-file"
+ln -s "$_rx/system-file" "$_rx/home/.kit-bootstrap-resume.sh" 2>/dev/null || true
+cat > "$_rx/bin/curl" <<'RX'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { echo "$2" >> "$RX/curl-wrote"; printf 'echo resumed as %s\n' "$KB_AS" > "$2"; }; shift; done
+RX
+printf '#!/bin/sh\necho "$2:x:1:1::$RX/home:/bin/sh"\n' > "$_rx/bin/getent"
+printf '#!/bin/sh\necho 1001\n' > "$_rx/bin/id"
+printf '#!/bin/sh\necho "chown $*" >> "$RX/gave-away"\n' > "$_rx/bin/chown"
+printf '#!/bin/sh\necho "su $2" >> "$RX/su-log"\nKB_AS="$2"; export KB_AS\nexec bash -c "$4"\n' > "$_rx/bin/su"
+chmod +x "$_rx/bin/"*
+_out="$(RX="$_rx" KB_AS=assistant PATH="$_rx/bin:$PATH" TMPDIR="$_rx/tmp" KB_SELF_URL=https://example.invalid/x.sh bash -c '
+  eval "$(cat lib.sh)"; kb_is_root(){ return 0; }; kb_resolve_tty(){ KB_TTY=none; }; log(){ :; }
+  reexec_as_user assistant' 2>&1)"
+t "reexec: the installer goes on as the account"            "$_out" "resumed as assistant"
+t "reexec: root downloads to a file of its own"             "$(grep -c "$_rx/home" "$_rx/curl-wrote")" "0"
+t "reexec: root gives no file away"                         "$([ -e "$_rx/gave-away" ] && echo yes || echo no)" "no"
+t "reexec: what a planted link pointed to is untouched"     "$(cat "$_rx/system-file")" "root-only, must stay"
+t "reexec: the temporary copy is gone"                      "$(ls "$_rx/tmp" | wc -l | tr -d ' ')" "0"
+rm -rf "$_rx"
+
 echo "  $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
 TEST
