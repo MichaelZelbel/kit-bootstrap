@@ -4,9 +4,9 @@
 name: agent-cage
 on:
   push:
-    paths: [agent-cage.sh, .github/workflows/agent-cage.yml]
+    paths: [agent-cage.sh, test-agent-cage-accounts.sh, .github/workflows/agent-cage.yml]
   pull_request:
-    paths: [agent-cage.sh, .github/workflows/agent-cage.yml]
+    paths: [agent-cage.sh, test-agent-cage-accounts.sh, .github/workflows/agent-cage.yml]
   workflow_dispatch:
 jobs:
   cage:
@@ -19,6 +19,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: syntax
         run: bash -n agent-cage.sh
+      - name: key files are edited as their own account, never through a link as root
+        # In a throwaway container of the same Ubuntu version: the test creates accounts and
+        # changes /root/.ssh, so it never runs on the runner itself.
+        run: |
+          set -eu
+          docker run --rm -v "$PWD":/src:ro "ubuntu:${MATRIX_OS#ubuntu-}" bash /src/test-agent-cage-accounts.sh
+        env:
+          MATRIX_OS: ${{ matrix.os }}
       - name: install, check and selftest at once, as every installer does
         run: |
           sudo bash agent-cage.sh install

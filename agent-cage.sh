@@ -49,7 +49,7 @@
 # =============================================================================
 set -u
 
-AGENT_CAGE_VERSION="1.0.2"
+AGENT_CAGE_VERSION="1.0.3"
 CONF_DIR=/etc/agent-cage
 CONF="$CONF_DIR/config"
 BIN=/usr/local/bin/agent-cage
@@ -328,29 +328,200 @@ cmd_install() {
   _say "installed $AGENT_CAGE_VERSION: agent.slice (net $(sed -n 's/^CPUQuota=//p' "$SLICE") CPU, one core per command), agent-cage, agent-cage-ssh, agent-cage-shell, agent-cage-watch (every 10 min)"
 }
 
+# --- editing a key file without trusting the account it belongs to --------------------------
+# The accounts are where AI agents run, so an account is treated as possibly hostile. It can
+# replace ~/.ssh or authorized_keys with a link before root gets here, and make root read or
+# rewrite a file somewhere else, or leave a root-owned file behind. So root never opens, reads,
+# writes, copies or renames anything inside a home that is not its own: the edit runs as the
+# account that owns the home (what it may not change, it cannot change through a link either),
+# and root only reads back a short, cleaned-up answer. Which account is decided from /etc/passwd
+# and the path as written, never from who owns the file and never by following links.
+_AC_PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+_q() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+# _norm_path PATH: prints it absolute, without // and /./, and fails when it holds .. or a newline.
+_norm_path() {
+  local p="$1" c out="" parts
+  case "$p" in *$'\n'*) return 1 ;; /*) ;; *) p="$PWD/$p" ;; esac
+  IFS=/ read -ra parts <<<"$p"
+  for c in "${parts[@]}"; do
+    case "$c" in ""|.) continue ;; ..) return 1 ;; esac
+    out="$out/$c"
+  done
+  printf '%s' "${out:-/}"
+}
+
+# _root_controls PATH: true when nobody but root can change what this path leads to. It takes the
+# path component by component from /, looks at each as it is (owner root, not writable by group
+# or others, unless it is a link, whose own mode means nothing), and follows a link by putting its
+# target in front of what is left, so a link in the middle is judged like the rest. At most 40
+# links; an empty target or a missing part refuses. (The same walk as kb_root_controls in lib.sh.)
+_root_controls() {
+  local rest="${1:-}" cur="/" comp next target owner mode links=0
+  case "$rest" in /*) ;; *) return 1 ;; esac
+  owner="$(stat -c %u / 2>/dev/null)" && mode="$(stat -c %a / 2>/dev/null)" || return 1
+  [ "$owner" = "0" ] && [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+  while [ -n "$rest" ]; do
+    comp="${rest%%/*}"
+    if [ "$rest" = "$comp" ]; then rest=""; else rest="${rest#*/}"; fi
+    case "$comp" in
+      ""|.) continue ;;
+      ..) cur="$(dirname "$cur")"; continue ;;
+    esac
+    next="${cur%/}/$comp"
+    owner="$(stat -c %u "$next" 2>/dev/null)" || return 1
+    [ "$owner" = "0" ] || return 1
+    if [ -L "$next" ]; then
+      links=$((links + 1)); [ "$links" -le 40 ] || return 1
+      target="$(readlink "$next" 2>/dev/null)" && [ -n "$target" ] || return 1
+      if [ -n "$rest" ]; then rest="$target/$rest"; else rest="$target"; fi
+      case "$target" in /*) cur="/" ;; esac
+    else
+      mode="$(stat -c %a "$next" 2>/dev/null)" || return 1
+      [ $(( 8#$mode & 8#022 )) -eq 0 ] || return 1
+      cur="$next"
+    fi
+  done
+  return 0
+}
+
+# _account_for_path PATH: the account whose home PATH lies in, by comparing the text of the path
+# with the homes in /etc/passwd (the longest home wins). Sets T_USER T_UID T_GID T_HOME; fails when
+# no home holds it. Follows no link.
+_account_for_path() {
+  local p="$1" u pw uid gid gc h sh bl=0
+  T_USER=""
+  while IFS=: read -r u pw uid gid gc h sh; do
+    case "$h" in /?*) ;; *) continue ;; esac
+    h="${h%/}"; [ -n "$h" ] || continue
+    case "$p" in "$h"/*) ;; *) continue ;; esac
+    [ "${#h}" -gt "$bl" ] || continue
+    bl="${#h}"; T_USER="$u"; T_UID="$uid"; T_GID="$gid"; T_HOME="$h"
+  done </etc/passwd
+  [ -n "$T_USER" ]
+}
+
+# _edit_run USER UID GID HOME SECONDS SCRIPT ARGS...: runs an sh script as that account (as root
+# itself for uid 0), in a way that gives it nothing of root's: no environment but a home and a
+# short PATH, / as its folder, no terminal (setsid), nothing to read, a time limit, and nothing
+# from the account's home is run to start it (no login shell, no rc files; a nologin shell does
+# not matter). Sets EDIT_RC and EDIT_OUT: its exit code, and what it printed, cut to 8 KB and
+# stripped to plain printable ASCII, so the account cannot send root's terminal anything.
+_edit_run() {
+  local user="$1" uid="$2" gid="$3" home="$4" secs="$5" script="$6" out rc
+  shift 6
+  out=$( { _edit_hop "$user" "$uid" "$gid" "$home" "$secs" "$script" "$@" </dev/null 2>&1 \
+           | timeout --kill-after=5 $((secs + 10)) head -c 8192; printf '\n%s' "${PIPESTATUS[0]}"; } )
+  rc="${out##*$'\n'}"
+  case "$rc" in ''|*[!0-9]*) rc=1 ;; esac
+  out="${out%$'\n'*}"
+  EDIT_RC="$rc"
+  EDIT_OUT="$(printf '%s' "$out" | LC_ALL=C tr -cd '\11\12\40-\176')"
+}
+_edit_hop() {
+  local user="$1" uid="$2" gid="$3" home="$4" secs="$5" script="$6" cmd a
+  shift 6
+  cd / || return 1
+  if [ "$uid" = 0 ]; then
+    setsid -w timeout --kill-after=5 "$secs" env -i HOME="$home" PATH="$_AC_PATH" LC_ALL=C \
+      /bin/sh -c "$script" agent-cage-edit "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    setsid -w timeout --kill-after=5 "$secs" runuser -u "$user" -- env -i HOME="$home" USER="$user" \
+      LOGNAME="$user" PATH="$_AC_PATH" LC_ALL=C /bin/sh -c "$script" agent-cage-edit "$@"
+  elif command -v setpriv >/dev/null 2>&1; then
+    setsid -w timeout --kill-after=5 "$secs" setpriv --reuid="$uid" --regid="$gid" --init-groups \
+      env -i HOME="$home" USER="$user" LOGNAME="$user" PATH="$_AC_PATH" LC_ALL=C \
+      /bin/sh -c "$script" agent-cage-edit "$@"
+  elif command -v su >/dev/null 2>&1; then
+    cmd="exec env -i HOME=$(_q "$home") USER=$(_q "$user") LOGNAME=$(_q "$user") PATH=$(_q "$_AC_PATH") LC_ALL=C /bin/sh -c $(_q "$script") agent-cage-edit"
+    for a in "$@"; do cmd="$cmd $(_q "$a")"; done
+    setsid -w timeout --kill-after=5 "$secs" su -s /bin/sh "$user" -c "$cmd"
+  else
+    echo "no runuser, setpriv or su to work as the account" >&2; return 126
+  fi
+}
+
+# _target_for FILE: decides which account FILE is edited as, sets T_USER T_UID T_GID T_HOME.
+# A file in an account's home is edited as that account. Anything else (root's own home, or a file
+# in no home) only when every folder on its way is root's and nobody else can write to it.
+# On failure sets T_WHY.
+_target_for() {
+  local dir; dir="$(dirname "$1")"
+  if _account_for_path "$1"; then
+    [ "$T_UID" = 0 ] || return 0
+  else
+    T_USER=root; T_UID=0; T_GID=0; T_HOME=/root
+  fi
+  _root_controls "$dir" && return 0
+  T_WHY="the folder $dir is missing, or it, or a folder above it, can be changed by an account other than root, and the file is in no other account's home (the path is compared with the homes in /etc/passwd as written, links are not followed)"
+  return 1
+}
+
+# The edits themselves, as the account runs them (POSIX sh). They exit 0 when done, 3 when there
+# is no such file, 4 when no key matches, 5 when a backup cannot be made, 6 when there is no
+# temporary file, 7 when the file cannot be written, 8 when the edit itself failed. Everything
+# they tell the caller goes to standard output, one line each.
+_SCRIPT_CAGEKEY=$(cat <<'EOF'
+f=$1; m=$2; fc=$3; n=0
+[ -f "$f" ] || exit 3
+grep -F -- "$m" "$f" >/dev/null 2>&1 || exit 4
+[ -w "$f" ] || exit 7
+cp -p "$f" "$f.bak-agent-cage-$(date +%Y%m%d%H%M%S)" || exit 5
+t=$(mktemp) || exit 6
+exec 3>&1
+nonl=0
+while IFS= read -r line || { [ -n "$line" ] && nonl=1; }; do
+  case "$line" in
+    *"$m"*)
+      case "$line" in
+        *agent-cage-ssh*) : ;;
+        *'command="'*) printf 'SKIP %.60s\n' "$line" >&3 ;;
+        ssh-*|ecdsa-*|sk-*) line="command=\"$fc\" $line"; n=$((n + 1)) ;;
+        *) line="command=\"$fc\",$line"; n=$((n + 1)) ;;
+      esac ;;
+  esac
+  if [ "$nonl" = 1 ]; then printf '%s' "$line"; else printf '%s\n' "$line"; fi
+done <"$f" >"$t"
+cat "$t" >"$f" || { rm -f "$t"; exit 7; }
+rm -f "$t"
+printf 'DONE %s\n' "$n"
+EOF
+)
+_SCRIPT_UNCAGE=$(cat <<'EOF'
+f=$1; b=$2
+[ -f "$f" ] || exit 0
+grep -q agent-cage-ssh "$f" 2>/dev/null || exit 0
+[ -w "$f" ] || exit 7
+t=$(mktemp) || exit 6
+sed -E "s#command=\"(AGENT_CAGE_SSH_MAX=[^ ]+ )?$b\"(,| )##" <"$f" >"$t" || { rm -f "$t"; exit 8; }
+cat "$t" >"$f" || { rm -f "$t"; exit 7; }
+rm -f "$t"
+EOF
+)
+
 cmd_cage_key() {
   _need_root
-  local file="${1:-}" match="${2:-}" max="${4:-}" n=0 tmp fc="$SSH_BIN"
+  local file="${1:-}" match="${2:-}" max="${4:-}" fc="$SSH_BIN" line n=0
   [ "${3:-}" = --max ] && [ -n "$max" ] && fc="AGENT_CAGE_SSH_MAX=$max $SSH_BIN"
-  [ -f "$file" ] && [ -n "$match" ] || _die "usage: cage-key AUTHORIZED_KEYS_FILE MATCH [--max 8h]"
+  [ -n "$file" ] && [ -n "$match" ] || _die "usage: cage-key AUTHORIZED_KEYS_FILE MATCH [--max 8h]"
+  file="$(_norm_path "$file")" || _die "usage: cage-key AUTHORIZED_KEYS_FILE MATCH [--max 8h] (the path must not contain .. or a line break)"
   [ -x "$SSH_BIN" ] || _die "run install first"
-  grep -F -- "$match" "$file" >/dev/null || _die "no key in $file matches '$match'"
-  cp -p "$file" "$file.bak-agent-cage-$(date +%Y%m%d%H%M%S)"
-  tmp=$(mktemp)
-  while IFS= read -r line || [ -n "$line" ]; do
+  _target_for "$file" || _die "will not edit $file as root: $T_WHY"
+  _edit_run "$T_USER" "$T_UID" "$T_GID" "$T_HOME" 30 "$_SCRIPT_CAGEKEY" "$file" "$match" "$fc"
+  case "$EDIT_RC" in
+    0) ;;
+    3) _die "usage: cage-key AUTHORIZED_KEYS_FILE MATCH [--max 8h] (no file $file)" ;;
+    4) _die "no key in $file matches '$match'" ;;
+    *) _die "could not change $file as its account ($T_USER): the account may not write that file or its folder, so nothing was changed (exit code $EDIT_RC)" ;;
+  esac
+  while IFS= read -r line; do
     case "$line" in
-      *"$match"*)
-        case "$line" in
-          *agent-cage-ssh*) : ;;
-          *'command="'*) _say "left alone, it already has its own command=: ${line:0:60}..." ;;
-          ssh-*|ecdsa-*|sk-*) line="command=\"$fc\" $line"; n=$((n + 1)) ;;
-          *) line="command=\"$fc\",$line"; n=$((n + 1)) ;;
-        esac ;;
+      "SKIP "*) _say "left alone, it already has its own command=: ${line#SKIP }..." ;;
+      "DONE "[0-9]*) n="${line#DONE }" ;;
     esac
-    printf '%s\n' "$line"
-  done <"$file" >"$tmp"
-  cat "$tmp" >"$file"; rm -f "$tmp"
-  _say "caged $n key(s) matching '$match' in $file"
+  done <<<"$EDIT_OUT"
+  _say "caged ${n//[!0-9]/} key(s) matching '$match' in $file"
 }
 
 cmd_watch_unit() {
@@ -436,18 +607,45 @@ cmd_uninstall() {
   _need_root
   systemctl disable --now agent-cage-watch.timer >/dev/null 2>&1
   rm -f "$UNIT_DIR/agent-cage-watch.service" "$UNIT_DIR/agent-cage-watch.timer" "$WATCH_BIN"
-  local f
-  for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
-    [ -f "$f" ] && grep -q agent-cage-ssh "$f" && sed -i -E "s#command=\"(AGENT_CAGE_SSH_MAX=[^ ]+ )?$SSH_BIN\"(,| )##" "$f"
+  # The key lines first, the program after: a key line that still named the removed program
+  # would lock that key out. Every account in /etc/passwd whose home has an authorized_keys is
+  # cleaned as that account (see _edit_run); root's own as root. One that cannot be cleaned is
+  # said so, uninstall goes on with everything else, and ends with an error.
+  local bad=0 seen="|" u pw uid gid gc h sh f d
+  while IFS=: read -r u pw uid gid gc h sh; do
+    case "$h" in /?*) ;; *) continue ;; esac
+    h="${h%/}"; [ -n "$h" ] || continue
+    case "$seen" in *"|$h|"*) continue ;; esac
+    f="$h/.ssh/authorized_keys"
+    # Only looks whether it is there; nothing in the home is opened.
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    seen="$seen$h|"
+    if [ "$uid" = 0 ] && ! _root_controls "$h/.ssh"; then
+      _say "could not clean the key lines of $u in $f: $h/.ssh can be changed by an account other than root" >&2; bad=$((bad + 1)); continue
+    fi
+    _edit_run "$u" "$uid" "$gid" "$h" 30 "$_SCRIPT_UNCAGE" "$f" "$SSH_BIN"
+    if [ "$EDIT_RC" != 0 ]; then
+      _say "could not clean the agent-cage key lines of account $u in $f (that account cannot change the file; exit code $EDIT_RC)" >&2
+      bad=$((bad + 1))
+    fi
+  done </etc/passwd
+  for f in /home/*/.ssh/authorized_keys; do
+    d="${f%/.ssh/authorized_keys}"
+    case "$seen" in *"|$d|"*) continue ;; esac
+    { [ -e "$f" ] || [ -L "$f" ]; } && _say "left alone: $f belongs to no account in /etc/passwd, so no key in it can log in"
   done
-  local u
-  for u in $(cut -d: -f1 /etc/passwd); do
-    crontab -u "$u" -l 2>/dev/null | grep -q "^SHELL=$SHELL_BIN" || continue
-    crontab -u "$u" -l | grep -v "^SHELL=$SHELL_BIN" | crontab -u "$u" -
+  local fu
+  for fu in $(cut -d: -f1 /etc/passwd); do
+    crontab -u "$fu" -l 2>/dev/null | grep -q "^SHELL=$SHELL_BIN" || continue
+    crontab -u "$fu" -l | grep -v "^SHELL=$SHELL_BIN" | crontab -u "$fu" -
   done
   rm -f "$SSH_BIN" "$SHELL_BIN" "$BIN" "$SLICE"
   systemctl daemon-reload
   _say "removed (config kept in $CONF_DIR)"
+  if [ "$bad" -gt 0 ]; then
+    _say "stop: $bad key file(s) could not be cleaned. A key line there that still starts with command=\"$SSH_BIN\" cannot log in any more, because that program is gone: take that part out of the line by hand, as that account or as its owner" >&2
+    return 1
+  fi
 }
 
 case "${1:-}" in
@@ -456,7 +654,7 @@ case "${1:-}" in
   watch-unit) shift; cmd_watch_unit "$@" ;;
   check) cmd_check ;;
   selftest) cmd_selftest ;;
-  uninstall) cmd_uninstall ;;
+  uninstall) cmd_uninstall; exit $? ;;
   version) echo "$AGENT_CAGE_VERSION" ;;
   *) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
