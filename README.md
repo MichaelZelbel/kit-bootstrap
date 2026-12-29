@@ -97,7 +97,7 @@ lives here.
 **`agent-cage.sh`**: the server's own limit on every command an AI agent runs.
 Every product that puts an agent on a Linux server installs it. It is one
 self-contained file, so a kit copies it into its package, pinned to a tag
-(`agent-cage-v1.0.2`) and its SHA-256. It exists because on 2026-09-21 an
+(`agent-cage-v1.0.3`) and its SHA-256. It exists because on 2026-09-21 an
 agent's `grep -rln ... $D/..` ran with an empty `$D`, searched the whole disk
 including `/proc`, outlived the SSH call that started it, and held a CPU core
 for 5.4 days until the hosting company throttled the server. Rules asking
@@ -109,6 +109,8 @@ agents to write better commands do not hold, so the server draws the line:
   Put it in front of every scheduled agent run.
 - `agent-cage.sh cage-key FILE MATCH` routes an agent's SSH key through the
   cage. Interactive logins and file copies behave as before.
+  It, and `uninstall`, edit a key file in an account's home as that account,
+  never as root, so an account cannot point root at another file with a link.
 - `SHELL=/usr/local/sbin/agent-cage-shell` at the top of a crontab cages every
   job in it.
 - `agent-cage.sh watch-unit 'hermes-gateway*.service'` has the ten-minute
